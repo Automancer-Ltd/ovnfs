@@ -89,6 +89,13 @@ type Caches struct {
 	// [Caches.lookupInfo]).
 	namesMu sync.RWMutex
 	names   map[ident.ID]string
+	// heldFiles is the record of the cache-root files the fence showed, with
+	// their sums, for a link change past it (held.go).
+	heldFiles heldRecord
+	// walked is closed once the walk of the cache roots ended; walking says
+	// a walk was started, as [Base.TakeCaches] does for a shared folder.
+	walking atomic.Bool
+	walked  chan struct{}
 }
 
 // cacheRoot is a local root the snapshot holds, as the folder had it when the
@@ -110,7 +117,7 @@ func (c *Caches) Wait() { <-c.done }
 func (b *Base) newCaches(id string) *Caches {
 	dir := filepath.Join(b.config.StateDir, cachesDir, id)
 	t := filepath.Join(dir, treeDir)
-	c := &Caches{id: id, dir: dir, tree: t, locator: newLocator(b.config.StateDir), virtual: strings.HasPrefix(id, VirtualCachesPrefix), listed: make(chan struct{}), done: make(chan struct{})}
+	c := &Caches{id: id, dir: dir, tree: t, locator: newLocator(b.config.StateDir), virtual: strings.HasPrefix(id, VirtualCachesPrefix), listed: make(chan struct{}), done: make(chan struct{}), walked: make(chan struct{})}
 	if !c.virtual || len(b.gitRoots) != 0 {
 		c.files = newTree(t)
 	}
@@ -147,12 +154,18 @@ func (b *Base) takeCaches(c *Caches) *Caches {
 			c.fence.at = at
 		}
 	}
+	if c.shared() {
+		c.walking.Store(true)
+	}
 	if c.files == nil {
 		c.finish()
 	}
 	b.serve(c)
 	if c.files != nil {
 		go c.take(b)
+	}
+	if c.walking.Load() {
+		go c.walk(b)
 	}
 	return c
 }
@@ -261,6 +274,7 @@ func (b *Base) OpenCaches(id string) *Caches {
 		if c.virtual && c.files == nil && len(b.fencedRoots) != 0 && c.fence.at == 0 {
 			return b.takeCaches(c)
 		}
+		c.heldLoad()
 	}
 	c.finish()
 	b.serve(c)
@@ -272,9 +286,14 @@ func (c *Caches) copiesLocal(root string) bool {
 	return !c.virtual || c.files != nil && isNestedGitRoot(root)
 }
 
-// finish makes a snapshot with no pending copies immediately available.
+// finish makes a snapshot with no pending copies immediately available. A
+// snapshot whose cache roots no walk sums (see [heldRecord]) has none to wait
+// for.
 func (c *Caches) finish() {
 	close(c.listed)
+	if !c.walking.Load() {
+		close(c.walked)
+	}
 	c.ready.Store(true)
 	close(c.done)
 }

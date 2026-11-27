@@ -439,6 +439,19 @@ inode identity, as Windows, which reports no link count, always does; there
 the first name a checkout copies up takes the identity along, and a second
 gets its own (`overlay.FS.inherit`).
 
+A change time also moves when nothing in the file did: another name is
+linked to it, or unlinked from it, as a package manager linking store
+files into a tree does, or a worktree's removal, a backup or a store prune.
+Such a file would leave every open checkout although its bytes are the ones
+the fence showed. So a snapshot keeps a record of the files it showed
+(`base/held.go`, file `held`): the inode, type, size, mtime and a sum of the
+bytes of each, taken once by a low-priority walk of the cache roots. A file
+past the fence stays in the view while it is still that entry with those
+bytes, and each read sums it again through the open descriptor or trusts the
+change time it last answered at. Anything else past the fence leaves as
+before, including a rewrite in place with the size and mtime restored, and a
+file whose bytes differ is forgotten.
+
 A handle on a file the host removes or replaces below a local directory is
 stale (`ESTALE`), even for a process still reading it. NFSv3 has no open, so
 the server cannot tell that reader's `GETATTR` from a new open's: answering
