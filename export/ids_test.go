@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -535,4 +536,42 @@ func TestCachedFencedReadDetectsHostChangeNFS(t *testing.T) {
 	_, _, st, err = c.Write(aFH, 0, []byte("upper-aaa"), nfstest.FileSync)
 	nfsStatus(t, st, nfstest.OK, err)
 	nfsRead(t, c, aFH, "upper-aaa")
+}
+
+// TestCacheFileIDsStayResolvable checks that an id handed out for a cache
+// file keeps resolving however many cache files were looked up after it
+// (stencil-hq/ovnfs#115). A FUSE node id, which the kernel keeps from a
+// lookup until it forgets the entry, is resolved back to a path through the
+// snapshot's memo of State identities. That memo was direct-mapped, 1<<15
+// slots keyed by inode, so among more files than slots each lookup forgot an
+// earlier file and the kernel's OPEN by its node id answered ESTALE: 16
+// parallel readers of a 34,890-file node_modules lost 3 to 5 reads in 20
+// rounds (the kernel retries an open once, which hid most of the losses).
+func TestCacheFileIDsStayResolvable(t *testing.T) {
+	const files = 1<<15 + 2048
+	lower := make(map[string]string, files)
+	for i := range files {
+		lower[fmt.Sprintf("node_modules/f%05d.json", i)] = "{}"
+	}
+	f := newStack(t, lower)
+	f.create(t, "app")
+	nodes := f.export.Nodes()
+	ids := make([]uint64, files)
+	for i := range files { // every LOOKUP the readers' first round made
+		p := fmt.Sprintf("app/node_modules/f%05d.json", i)
+		info, err := nodes.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids[i] = nodes.IDOf(p, info); ids[i] == 0 {
+			t.Fatalf("%s has no id", p)
+		}
+	}
+	for i, id := range ids {
+		file, _, _, err := nodes.OpenID(id, os.O_RDONLY)
+		if err != nil {
+			t.Fatalf("open file %d by id %#x after the whole tree was looked up: %v", i, id, err)
+		}
+		file.Close()
+	}
 }
