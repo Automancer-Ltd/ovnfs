@@ -68,6 +68,11 @@ func newUseFixture(t *testing.T, files map[string]string) (*fixture, string) {
 		}
 	}
 	f.countingMount(t)
+	if !f.srv.Prunes() {
+		// Every case reads quiescent after a use, which needs the kernel to
+		// drop idle inodes on request.
+		t.Skip("this kernel lacks FUSE_NOTIFY_PRUNE (FUSE protocol 7.45)")
+	}
 	return f, lower
 }
 
