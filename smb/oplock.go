@@ -60,7 +60,7 @@ func (s *Server) Quiesce(ctx context.Context) (func(), error) {
 			result <- err
 			return
 		}
-		breaks := g.breakCaching("", true, func(grant *oplockGrant) bool { return grant.state&4 != 0 })
+		breaks := g.breakCaching("", true, 0, func(grant *oplockGrant) bool { return grant.state&4 != 0 })
 		for _, pending := range breaks {
 			select {
 			case <-pending.done:
@@ -120,7 +120,7 @@ func (r *request) withWriteBarrier(o *open, descendants, preserveOwner bool, run
 		p, owner = o.path, g.grants[o]
 		g.mu.Unlock()
 	}
-	breaks := g.breakCaching(p, descendants, func(grant *oplockGrant) bool {
+	breaks := g.breakCaching(p, descendants, 0, func(grant *oplockGrant) bool {
 		if grant.state&4 == 0 {
 			return false
 		}
@@ -227,7 +227,7 @@ func init() { handlers[cmdOplockBreak] = handleOplockBreak }
 // grantCaching grants caching only to an isolated open or handles sharing a client lease key.
 func (g *openRegistry) grantCaching(c *conn, o *open, a createArgs) (uint16, uint32) {
 	o.mu.Lock()
-	p := o.path
+	p, id := o.path, o.fileID
 	o.mu.Unlock()
 	policyEpoch := g.writeEpoch.Load()
 	cacheable := c.srv.FS.Cacheable(p)
@@ -245,14 +245,16 @@ func (g *openRegistry) grantCaching(c *conn, o *open, a createArgs) (uint16, uin
 	var grant *oplockGrant
 	// Include grants whose CREATE has not published its handle yet. Quiesce
 	// uses the same registry, so a concurrent grant cannot escape its snapshot.
+	// A linked file's other names count too, though a lease key names one path.
 	for other, previous := range g.grants {
 		other.mu.Lock()
 		samePath := other.path == p
+		sameFile := samePath || id != 0 && other.fileID == id
 		other.mu.Unlock()
-		if other == o || !samePath {
+		if other == o || !sameFile {
 			continue
 		}
-		if lease && previous != nil && previous.lease && previous.key == a.leaseKey && previous.c.clientGUID == c.clientGUID {
+		if samePath && lease && previous != nil && previous.lease && previous.key == a.leaseKey && previous.c.clientGUID == c.clientGUID {
 			grant = previous
 			continue
 		}
@@ -326,9 +328,10 @@ func (grant *oplockGrant) leaseFlags() uint32 {
 	return flags
 }
 
-// breakConflicting revokes other lease keys before a newly opened handle can access their data.
-func (g *openRegistry) breakConflicting(c *conn, p string, key [16]byte, lease bool) []*oplockGrant {
-	return g.breakCaching(p, false, func(grant *oplockGrant) bool {
+// breakConflicting revokes other lease keys before a newly opened handle can
+// access their data, at p and, through id, at the file's other names.
+func (g *openRegistry) breakConflicting(c *conn, p string, id uint64, key [16]byte, lease bool) []*oplockGrant {
+	return g.breakCaching(p, false, id, func(grant *oplockGrant) bool {
 		return !(lease && grant.lease && key == grant.key && c.clientGUID == grant.c.clientGUID)
 	})
 }
@@ -340,7 +343,7 @@ func withinPath(p, root string) bool {
 
 // breakDescendants revokes all caches on a path and its children, including the caller's lease key.
 func (g *openRegistry) breakDescendants(p string) []*oplockGrant {
-	return g.breakCaching(strings.TrimSuffix(p, "/"), true, func(*oplockGrant) bool { return true })
+	return g.breakCaching(strings.TrimSuffix(p, "/"), true, 0, func(*oplockGrant) bool { return true })
 }
 
 // breakNamespaceSource preserves a lease owner's source inode through rename
@@ -349,18 +352,21 @@ func (g *openRegistry) breakDescendants(p string) []*oplockGrant {
 // would deadlock its flush. Directory renames likewise preserve that client's
 // descendants. Targets being replaced and external Quiesce never use this
 // exemption; delete disposition retains the inode until its last handle closes.
-func (g *openRegistry) breakNamespaceSource(c *conn, p string, key [16]byte, lease, directory bool) []*oplockGrant {
+// A nonzero id also selects the file's other names, for a truncating open.
+func (g *openRegistry) breakNamespaceSource(c *conn, p string, id uint64, key [16]byte, lease, directory bool) []*oplockGrant {
+	p = strings.TrimSuffix(p, "/")
 	if !c.srv.WriteCache {
-		return g.breakDescendants(p)
+		return g.breakCaching(p, true, id, func(*oplockGrant) bool { return true })
 	}
-	return g.breakCaching(strings.TrimSuffix(p, "/"), true, func(grant *oplockGrant) bool {
+	return g.breakCaching(p, true, id, func(grant *oplockGrant) bool {
 		return !(grant.lease && grant.c.clientGUID == c.clientGUID && (directory || lease && grant.key == key))
 	})
 }
 
-// breakCaching selects each matching lease of the opens at p (and, with
-// subtree, below p) once, snapshots its wait channel, and sends outside registry locks.
-func (g *openRegistry) breakCaching(p string, subtree bool, matches func(*oplockGrant) bool) []*oplockGrant {
+// breakCaching selects each matching lease of the opens at p (with subtree,
+// below p; with a nonzero id, of that file under any name) once, snapshots
+// its wait channel, and sends outside registry locks.
+func (g *openRegistry) breakCaching(p string, subtree bool, id uint64, matches func(*oplockGrant) bool) []*oplockGrant {
 	g.mu.Lock()
 	var breaks []*oplockGrant
 	var notifications []struct {
@@ -369,9 +375,9 @@ func (g *openRegistry) breakCaching(p string, subtree bool, matches func(*oplock
 	}
 	for o, grant := range g.grants {
 		o.mu.Lock()
-		q := o.path
+		q, file := o.path, o.fileID
 		o.mu.Unlock()
-		if q != p && !(subtree && withinPath(q, p)) {
+		if q != p && !(subtree && withinPath(q, p)) && (id == 0 || file != id) {
 			continue
 		}
 		if grant == nil || grant.state == 0 && grant.level == 0 {

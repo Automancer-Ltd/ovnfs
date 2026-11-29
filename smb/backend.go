@@ -17,6 +17,8 @@ type Backend interface {
 	// backend's Lstat/Stat of p) describes, without a syscall; 0 when
 	// undeterminable.
 	IDOf(p string, info os.FileInfo) uint64
+	// Link gives the file at oldname the additional name newname, sharing its file id.
+	Link(oldname, newname string) error
 	// Cacheable permits caching only when backend changes can call Server.Changed.
 	Cacheable(p string) bool
 	Statfs() (Statfs, error)

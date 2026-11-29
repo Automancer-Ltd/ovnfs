@@ -85,6 +85,7 @@ type open struct {
 	id                           fileID
 	tree                         *tree
 	path                         string
+	fileID                       uint64 // backing file's id, shared by a linked file's names; under mu
 	file                         billy.File
 	isDir                        bool
 	access, shareAccess, options uint32

@@ -226,7 +226,7 @@ func queryFSInfo(r *request, class byte) ([]byte, bool, uint32) {
 		b = binary.LittleEndian.AppendUint32(nil, 7)
 		b = binary.LittleEndian.AppendUint32(b, 0x20)
 	case 5:
-		b = binary.LittleEndian.AppendUint32(nil, 0x8f)
+		b = binary.LittleEndian.AppendUint32(nil, 0x0040008f) // 0x8f plus FILE_SUPPORTS_HARD_LINKS
 		b = binary.LittleEndian.AppendUint32(b, 255)
 		b = binary.LittleEndian.AppendUint32(b, 8)
 		b = utf16Append(b, "NTFS")

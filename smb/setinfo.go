@@ -1,9 +1,11 @@
 package smb
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"io"
 	"os"
+	"path"
 
 	"github.com/stencil-hq/ovnfs/ntinfo"
 )
@@ -27,7 +29,7 @@ func handleSetInfo(r *request) ([]byte, uint32) {
 	if st != statusSuccess {
 		return nil, st
 	}
-	if q[2] == 1 && (q[3] == 10 || q[3] == 13 || q[3] == 64) {
+	if q[2] == 1 && (q[3] == 10 || q[3] == 11 || q[3] == 13 || q[3] == 64) {
 		return namespaceSetInfo(r, o, q[3], data)
 	}
 	changesMetadata := q[2] == 3 || q[2] == 1 && (q[3] == 4 || q[3] == 19 || q[3] == 20 || q[3] == 39)
@@ -115,8 +117,6 @@ func handleSetInfo(r *request) ([]byte, uint32) {
 			}
 			filter |= 4
 		}
-	case 11:
-		return nil, statusNotSupported
 	case 14:
 		if len(data) < 8 {
 			return nil, statusInfoLengthMismatch
@@ -188,6 +188,7 @@ func handleSetInfo(r *request) ([]byte, uint32) {
 
 // namespaceSetInfo releases both the open and CREATE transaction locks during
 // cache breaks: clients may need to reopen, flush, or close the affected handles.
+// A link (class 11) carries its new name as a rename (class 10) does.
 func namespaceSetInfo(r *request, o *open, class byte, data []byte) ([]byte, uint32) {
 	// Retain the grant gate across asynchronous retries as well as the final
 	// namespace transaction; same-key reopens must not reintroduce dirty data.
@@ -203,7 +204,7 @@ func namespaceSetInfo(r *request, o *open, class byte, data []byte) ([]byte, uin
 	}
 	var target string
 	var deleting bool
-	if class == 10 {
+	if class == 10 || class == 11 {
 		if len(data) < 20 {
 			return nil, statusInfoLengthMismatch
 		}
@@ -269,6 +270,89 @@ func namespaceSetInfo(r *request, o *open, class byte, data []byte) ([]byte, uin
 	return nil, statusPending
 }
 
+// linkAttempt gives the file at p the additional name target, replacing a file
+// there when replace is set. The file's caches under all its names are broken
+// first. The requesting client's own breaks of the source are not waited for:
+// it acknowledges only after this reply (a deferred close keeps its writer
+// leased), so every cargo link would stall for the break timeout.
+func linkAttempt(r *request, p string, info os.FileInfo, target string, replace bool) ([]byte, uint32, []*oplockGrant) {
+	g := &r.c.srv.st.opens
+	fs := r.c.srv.FS
+	if info.IsDir() {
+		return nil, statusFileIsADirectory, nil
+	}
+	if p == "" || target == "" {
+		return nil, statusAccessDenied, nil
+	}
+	if g.deletePending(p) || g.deletePending(target) {
+		return nil, statusDeletePending, nil
+	}
+	existing, e := fs.Lstat(target)
+	if e != nil && !os.IsNotExist(e) {
+		return nil, ntinfo.Status(e), nil
+	}
+	if e == nil {
+		if !replace {
+			return nil, statusObjectNameCollision, nil
+		}
+		if target == p {
+			return []byte{2, 0}, statusSuccess, nil
+		}
+		if existing.IsDir() {
+			return nil, statusAccessDenied, nil
+		}
+	}
+	var wait []*oplockGrant
+	for _, b := range g.breakCaching(p, false, fs.IDOf(p, info), func(*oplockGrant) bool { return true }) {
+		if !sameClient(b.c, r.c) {
+			wait = append(wait, b)
+		}
+	}
+	if e == nil {
+		wait = append(wait, g.breakDescendants(target)...)
+	}
+	if len(wait) != 0 {
+		return nil, statusPending, wait
+	}
+	if e == nil && len(g.at(target)) != 0 {
+		return nil, statusAccessDenied, nil
+	}
+	if g.cacheError() != nil {
+		return nil, statusUnsuccessful, nil
+	}
+	if e != nil {
+		if err := fs.Link(p, target); err != nil {
+			return nil, ntinfo.Status(err), nil
+		}
+		r.c.srv.st.notify.changedFiltered(target, notifyAdded, 1)
+		return []byte{2, 0}, statusSuccess, nil
+	}
+	// All or nothing, as on NTFS: link a hidden sibling, then rename it over.
+	staged := path.Join(path.Dir(target), "."+rand.Text()+".link")
+	if err := fs.Link(p, staged); err != nil {
+		return nil, ntinfo.Status(err), nil
+	}
+	if err := fs.Rename(staged, target); err != nil {
+		fs.Remove(staged)
+		return nil, ntinfo.Status(err), nil
+	}
+	// Renaming a name over another of the same file keeps both.
+	if _, err := fs.Lstat(staged); err == nil {
+		if err := fs.Remove(staged); err != nil {
+			return nil, ntinfo.Status(err), nil
+		}
+		return []byte{2, 0}, statusSuccess, nil
+	}
+	r.c.srv.st.notify.changedFiltered(target, notifyRemoved, 1)
+	r.c.srv.st.notify.changedFiltered(target, notifyAdded, 1)
+	return []byte{2, 0}, statusSuccess, nil
+}
+
+// sameClient reports whether two connections are one client's (same GUID across channels).
+func sameClient(a, b *conn) bool {
+	return a == b || a.clientGUID != [16]byte{} && a.clientGUID == b.clientGUID
+}
+
 // namespaceAttempt revalidates handle lifetime, paths and directory contents
 // after every break and commits while competing namespace operations are excluded.
 func namespaceAttempt(r *request, o *open, class byte, data []byte, target string, deleting bool, cancelled <-chan struct{}) ([]byte, uint32, []*oplockGrant) {
@@ -286,7 +370,7 @@ func namespaceAttempt(r *request, o *open, class byte, data []byte, target strin
 		switch {
 		case dir:
 			unlock = g.lockAll()
-		case class == 10:
+		case class == 10 || class == 11:
 			unlock = g.lockNames(p, target)
 		default:
 			unlock = g.lockName(p)
@@ -319,13 +403,17 @@ func namespaceAttempt(r *request, o *open, class byte, data []byte, target strin
 	o.mu.Lock()
 	p, access := o.path, o.access
 	o.mu.Unlock()
-	if access&accessDelete == 0 {
+	// A link removes no name, so needs no DELETE (cifs opens with FILE_READ_ATTRIBUTES).
+	if class != 11 && access&accessDelete == 0 {
 		return nil, statusAccessDenied, nil
 	}
 	fs := r.c.srv.FS
 	info, err := fs.Lstat(p)
 	if err != nil {
 		return nil, ntinfo.Status(err), nil
+	}
+	if class == 11 {
+		return linkAttempt(r, p, info, target, data[0] != 0)
 	}
 	if class == 10 {
 		if target == p {
@@ -344,7 +432,7 @@ func namespaceAttempt(r *request, o *open, class byte, data []byte, target strin
 		if e != nil && !os.IsNotExist(e) {
 			return nil, ntinfo.Status(e), nil
 		}
-		breaks := g.breakNamespaceSource(r.c, p, key, lease, info.IsDir())
+		breaks := g.breakNamespaceSource(r.c, p, 0, key, lease, info.IsDir())
 		if e == nil {
 			breaks = append(breaks, g.breakDescendants(target)...)
 		}
@@ -373,7 +461,7 @@ func namespaceAttempt(r *request, o *open, class byte, data []byte, target strin
 		if p == "" || r.c.fileAttributes(info)&1 != 0 {
 			return nil, statusCannotDelete, nil
 		}
-		if breaks := g.breakNamespaceSource(r.c, p, key, lease, info.IsDir()); len(breaks) != 0 {
+		if breaks := g.breakNamespaceSource(r.c, p, 0, key, lease, info.IsDir()); len(breaks) != 0 {
 			return nil, statusPending, breaks
 		}
 		if info.IsDir() {

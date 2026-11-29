@@ -156,7 +156,7 @@ func TestSMBLeaseEpochPromotionAndBreak(t *testing.T) {
 			}
 			assertLeaseCache(t, third, 3)
 			g := &f.c.srv.st.opens
-			pending, packets := f.breaks(1, func() []*oplockGrant { return g.breakConflicting(f.c, "file", [16]byte{9}, true) })
+			pending, packets := f.breaks(1, func() []*oplockGrant { return g.breakConflicting(f.c, "file", 0, [16]byte{9}, true) })
 			body := packets[0]
 			if len(body) != 44 || binary.LittleEndian.Uint16(body[2:]) != tc.broken || binary.LittleEndian.Uint32(body[4:]) != 1 || binary.LittleEndian.Uint32(body[24:]) != 3 || binary.LittleEndian.Uint32(body[28:]) != 0 {
 				t.Fatalf("incorrect promoted lease break: %x", body)
@@ -180,7 +180,7 @@ func TestSMBLeaseGroupedBreakRejectsInvalidACK(t *testing.T) {
 	otherSession := &session{id: 2, conn: f.c}
 	second.tree = &tree{id: 2, sess: otherSession}
 	g := &f.c.srv.st.opens
-	pending, _ := f.breaks(1, func() []*oplockGrant { return g.breakConflicting(f.c, "file", [16]byte{}, false) })
+	pending, _ := f.breaks(1, func() []*oplockGrant { return g.breakConflicting(f.c, "file", 0, [16]byte{}, false) })
 	wrongClient := &conn{srv: f.c.srv, clientGUID: [16]byte{2}}
 	if got := f.ack(wrongClient, f.sess, a.leaseKey, 0); got != statusObjectNameNotFound {
 		t.Fatalf("other client's ACK status = %#x", got)
@@ -208,14 +208,14 @@ func TestSMBLeaseReopenCannotBypassPendingBreak(t *testing.T) {
 	a := leaseStateArgs(52, 1, 3, 10)
 	first, epoch, _ := f.open("file", a)
 	g := &f.c.srv.st.opens
-	pending, _ := f.breaks(1, func() []*oplockGrant { return g.breakConflicting(f.c, "file", [16]byte{2}, true) })
+	pending, _ := f.breaks(1, func() []*oplockGrant { return g.breakConflicting(f.c, "file", 0, [16]byte{2}, true) })
 	a.leaseState, a.leaseEpoch = 7, 50000
 	reopened, reopenedEpoch, flags := f.open("file", a)
 	if reopenedEpoch != epoch+1 || flags&2 == 0 {
 		t.Fatalf("pending reopen epoch=%d flags=%#x, want epoch=%d BREAK_IN_PROGRESS", reopenedEpoch, flags, epoch+1)
 	}
 	assertLeaseCache(t, reopened, 3)
-	again, _ := f.breaks(0, func() []*oplockGrant { return g.breakConflicting(f.c, "file", [16]byte{3}, true) })
+	again, _ := f.breaks(0, func() []*oplockGrant { return g.breakConflicting(f.c, "file", 0, [16]byte{3}, true) })
 	assertLeaseBreakPending(t, pending, true)
 	assertLeaseBreakPending(t, again, true)
 	if got := f.ack(f.c, f.sess, a.leaseKey, 0); got != statusSuccess {

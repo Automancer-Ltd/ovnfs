@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,9 +25,10 @@ import (
 // testBackend supplies stable file identities and volume statistics without importing the executable.
 type testBackend struct {
 	*overlay.FS
-	mu   sync.Mutex
-	ids  map[string]uint64
-	next uint64
+	mu         sync.Mutex
+	ids        map[string]uint64
+	next       uint64
+	refuseLink error // returned by Link when set, as for a link across checkouts
 }
 
 // FileID assigns an identity that is unaffected by an overlay copy-up.
@@ -40,6 +42,21 @@ func (b *testBackend) FileID(name string) uint64 {
 	b.next++
 	b.ids[name] = b.next
 	return b.next
+}
+
+// Link gives the new name its file's id, as the export's inode-backed ids do.
+func (b *testBackend) Link(oldname, newname string) error {
+	if b.refuseLink != nil {
+		return b.refuseLink
+	}
+	id := b.FileID(oldname)
+	if err := b.FS.Link(oldname, newname); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.ids[overlay.Clean(newname)] = id
+	b.mu.Unlock()
+	return nil
 }
 
 // IDOf returns the path-keyed identity; the test backend ignores info.
@@ -478,6 +495,44 @@ func TestSMBRenameReplacement(t *testing.T) {
 	diskEquals(t, fixture.lower, "destination", "destination data")
 	fixture.flush(t)
 	diskEquals(t, fixture.upper, "destination", "source data")
+}
+
+// TestSMBHardLink checks a link's shared data, replacement policy, and the
+// refusals NTFS makes. Shared ids are the export's (TestSMBLinkSharesFileID).
+func TestSMBHardLink(t *testing.T) {
+	fixture := startSMB(t, nil, func(lower, upper string) {
+		putDiskFile(t, lower, "source", "source data")
+		putDiskFile(t, lower, "taken", "taken data")
+		putDiskFile(t, lower, "dir/file", "inside")
+	})
+	backend := fixture.server.FS.(*testBackend)
+	c := guestClient(t, fixture)
+	source := mustOpen(t, c, "source", 1, 0x40)
+	c.expectStatus(c.link(source, "linked", false), wireSuccess)
+	c.expectStatus(c.link(source, "taken", false), wireCollision)
+	backend.refuseLink = syscall.EXDEV // as across checkouts: the target stays
+	c.expectStatus(c.link(source, "taken", true), 0xc00000d4)
+	backend.refuseLink = nil
+	linked := mustOpen(t, c, "linked", 1, 0x40)
+	c.expectStatus(c.write(linked, 0, []byte("linked")), wireSuccess)
+	readEquals(t, c, source, "linked data")
+	c.expectStatus(c.close(linked), wireSuccess)
+	taken := mustOpen(t, c, "taken", 1, 0x40)
+	readEquals(t, c, taken, "taken data")
+	c.expectStatus(c.close(taken), wireSuccess)
+	c.expectStatus(c.link(source, "taken", true), wireSuccess)
+	taken = mustOpen(t, c, "taken", 1, 0x40)
+	readEquals(t, c, taken, "linked data")
+	c.expectStatus(c.link(source, "source", false), wireCollision)
+	c.expectStatus(c.link(source, "source", true), wireSuccess)
+	c.expectStatus(c.link(source, "linked", true), wireSuccess) // already this file
+	if items, _ := fixture.fs.ReadDir(""); slices.ContainsFunc(items, func(i os.FileInfo) bool { return strings.HasSuffix(i.Name(), ".link") }) {
+		t.Fatal("replacing a name of the same file left its staged name")
+	}
+	c.expectStatus(c.link(source, "dir", true), wireAccessDenied)
+	dir := mustOpen(t, c, "dir", 1, 0x1)
+	c.expectStatus(c.link(dir, "dirlink", false), statusFileIsADirectory)
+	diskEquals(t, fixture.lower, "taken", "taken data")
 }
 
 // TestSMBDeleteOnClose checks create-option deletion and disposition-based lower whiteouts.
