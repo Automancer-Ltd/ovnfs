@@ -282,11 +282,28 @@ func (r *Registry) Reclaim(ctx context.Context, args api.ReclaimArgs) (api.Recla
 			}
 		}
 	}
-	// Memory files reach the upper first, so the upper holds the whole tree.
-	if err := h.fs.Flush(); err != nil {
+	// The bytes are counted before memory files spill: those take no disk
+	// space now, and a dry run must give the reclaim's own answer.
+	var present []string
+	for _, p := range paths {
+		if ok, err := upperHolds(h.upper, p); err != nil {
+			return api.ReclaimReply{}, coded(err)
+		} else if ok {
+			present = append(present, filepath.Join(h.upper, filepath.FromSlash(p)))
+		}
+	}
+	freed, err := freedBytes(present)
+	if err != nil {
 		return api.ReclaimReply{}, coded(err)
 	}
-	var held []string
+	// Memory files reach the upper first, so the upper holds the whole tree.
+	// A dry run leaves them where they are: it changes nothing.
+	if !args.DryRun {
+		if err := h.fs.Flush(); err != nil {
+			return api.ReclaimReply{}, coded(err)
+		}
+	}
+	var held, roots []string
 	for _, p := range paths {
 		ok, err := upperHolds(h.upper, p)
 		if err != nil {
@@ -294,17 +311,10 @@ func (r *Registry) Reclaim(ctx context.Context, args api.ReclaimArgs) (api.Recla
 		}
 		if ok {
 			held = append(held, p)
+			roots = append(roots, filepath.Join(h.upper, filepath.FromSlash(p)))
 		} else {
 			reply.Absent = append(reply.Absent, p)
 		}
-	}
-	roots := make([]string, len(held))
-	for i, p := range held {
-		roots[i] = filepath.Join(h.upper, filepath.FromSlash(p))
-	}
-	freed, err := freedBytes(roots)
-	if err != nil {
-		return api.ReclaimReply{}, coded(err)
 	}
 	reply.ReclaimedBytes, reply.State = freed, api.UseQuiescent
 	if args.DryRun {

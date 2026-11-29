@@ -36,6 +36,10 @@ import (
 // pruneBatch bounds the node ids of one prune notification.
 const pruneBatch = 1024
 
+// repruneEvery is how many prune delays pass before a checkout nothing
+// changed in is pruned again.
+const repruneEvery = 3
+
 // slotHolds counts what the kernel holds in one checkout slot.
 type slotHolds struct {
 	inflight atomic.Int64
@@ -43,11 +47,12 @@ type slotHolds struct {
 	idleAt   atomic.Int64  // Unix nanoseconds when the last request on the slot ended
 	changes  atomic.Uint64 // requests ended and forgets received, to prune only after a change
 
-	mu      sync.Mutex
-	nodes   map[uint64]uint64 // mu: kernel lookups per node id
-	lookups uint64            // mu: their sum
-	broken  bool              // mu: a FORGET gave back more than was counted
-	pruned  uint64            // mu: changes when the slot was last pruned
+	mu       sync.Mutex
+	nodes    map[uint64]uint64 // mu: kernel lookups per node id
+	lookups  uint64            // mu: their sum
+	broken   bool              // mu: a FORGET gave back more than was counted
+	pruned   uint64            // mu: changes when the slot was last pruned
+	prunedAt int64             // mu: Unix nanoseconds of that prune
 }
 
 // viewHolds holds every slot's counts, made on first use.
@@ -146,8 +151,10 @@ func (s *Server) Since() time.Time { return s.since }
 // pruneIdle asks the kernel, every half delay until stop closes, to drop the
 // unused inodes of each checkout idle for delay that changed since its last
 // prune. The forgets a prune brings count as a change, so the next pass
-// reaches the parent directories the last one freed; a checkout whose
-// remaining inodes are all in use stops changing, and is left alone.
+// reaches the parent directories the last one freed. A checkout whose
+// remaining inodes are all in use stops changing; it is pruned again only
+// every repruneEvery delays, since what releases an inode, such as a
+// process leaving its working directory, need not reach the daemon at all.
 func (x *exportFS) pruneIdle(stop <-chan struct{}, delay time.Duration) {
 	tick := time.NewTicker(max(delay/2, 50*time.Millisecond))
 	defer tick.Stop()
@@ -168,11 +175,11 @@ func (x *exportFS) pruneIdle(stop <-chan struct{}, delay time.Duration) {
 			}
 			changes := h.changes.Load()
 			h.mu.Lock()
-			if h.lookups == 0 || h.pruned == changes {
+			if h.lookups == 0 || h.pruned == changes && now-h.prunedAt < repruneEvery*int64(delay) {
 				h.mu.Unlock()
 				continue
 			}
-			h.pruned = changes
+			h.pruned, h.prunedAt = changes, now
 			ids := make([]uint64, 0, len(h.nodes))
 			for ino := range h.nodes {
 				ids = append(ids, ino)
