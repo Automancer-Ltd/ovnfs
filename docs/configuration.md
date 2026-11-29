@@ -294,6 +294,7 @@ env:
 | `git_hooks` | boolean | user file only: link each checkout's private git directory to the repository's hooks (default false) |
 | `local` | string | user file only: how new checkouts serve `local` paths — `virtual` (default, read live from the folder until written) or `frozen` (clone/copy at open) |
 | `stale_purge` | duration | user file only: how long after an `apply` or `land` left the folder holding all a checkout has the daemon removes it, unless its source files or git HEAD change first (default 24h; `7d`, `2w` work too; 0 never removes one) |
+| `reclaim` | string | user file only: names, comma-separated, of rebuildable trees `ovnfs reclaim` may remove from a checkout (default `node_modules`; empty allows none) |
 
 `rules` is a block scalar (`rules: |`) with one `<class> <predicate>` per line.
 Blank lines and lines starting with `#` are skipped; `#` after whitespace
@@ -350,7 +351,7 @@ ovnfs config edit --global
 The keys are `rules`, `cache.ROOT.rebuild`, `cache.ROOT.key`, `env.image`,
 `env.setup` and the daemon settings `state`, `mount`, `proto`, `memory`,
 `fsync`, `blob_cache`, `atime`, `allow_other`, `nfs_io_size`, `nfs_nointr`, `nfs_xattrs`,
-`git_remotes`, `git_hooks`, `local` and `stale_purge`.
+`git_remotes`, `git_hooks`, `local`, `stale_purge` and `reclaim`.
 A cache root may hold dots (`cache.web/.next.key`) and matches its entry
 however it is spelled (`cache.web/dist.rebuild` finds `./web/dist`).
 `rules`, `env.setup` and
