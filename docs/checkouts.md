@@ -400,8 +400,8 @@ started, or once a count is found inconsistent. Every fault reads `active` or
 
 The kernel keeps idle entries cached after their last use, each holding a
 lookup. So once a checkout has been idle ten seconds, the daemon asks the
-kernel to drop the cached inodes of it that nothing uses (Linux 6.18 and later,
-`FUSE_NOTIFY_PRUNE`). An inode still in use, such as a shell's working
+kernel to drop the cached inodes of it that nothing uses (`FUSE_NOTIFY_PRUNE`, FUSE
+protocol 7.45 and later). An inode still in use, such as a shell's working
 directory or an open file, is never dropped, so it keeps the checkout
 `active`. On an older kernel nothing is dropped and checkouts stay `active`
 until memory pressure evicts their entries.

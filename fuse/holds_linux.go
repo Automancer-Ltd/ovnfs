@@ -28,7 +28,7 @@ import (
 // each holding a lookup, until memory pressure evicts them. An idle checkout
 // would then never read quiescent. So once a checkout has been idle for the
 // prune delay, the daemon asks the kernel to drop the inodes of it that
-// nothing uses (FUSE_NOTIFY_PRUNE, Linux 6.18 and later): the kernel skips
+// nothing uses (FUSE_NOTIFY_PRUNE, FUSE protocol 7.45): the kernel skips
 // every inode still referenced, so a working directory or an open file keeps
 // its lookups and the checkout stays active. Without that notification the
 // kernel drops nothing, and checkouts read active until memory pressure does.
