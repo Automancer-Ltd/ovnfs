@@ -253,7 +253,7 @@ func (c *cli) completeCall(op string, args any) (json.RawMessage, bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), completeWait)
 	defer cancel()
-	client, err := awaitDaemon(ctx, c.state, 0, nil)
+	client, err := awaitDaemon(ctx, c.state, nil)
 	if err != nil {
 		return nil, false
 	}

@@ -165,7 +165,7 @@ func tuneTrial(ctx context.Context, root, source, home, exe string, base serveCm
 		}
 		cleanupErr = os.RemoveAll(trial)
 	}()
-	client, err := awaitDaemon(wait, state, srv.Process.Pid, exited)
+	client, err := awaitDaemon(wait, state, exited)
 	if err != nil {
 		result.Error = err.Error()
 		return

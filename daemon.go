@@ -96,17 +96,17 @@ func retired(err error) bool {
 // connect is one attempt of client.
 func (c *cli) connect() (*admin.Client, error) {
 	if c.autostart && !accepting(c.state) {
-		client, pid, err := startDaemon(c.ctx, c.state, c.mount)
+		client, started, err := startDaemon(c.ctx, c.state, c.mount)
 		if err != nil {
 			return nil, err
 		}
-		if pid != 0 {
-			fmt.Fprintf(stderr, "%s ovnfs (pid %d, log %s)\n", paint(stderr, styleGreen, "started"), pid, paint(stderr, styleDim, logPath(c.state)))
+		if started {
+			fmt.Fprintf(stderr, "%s ovnfs (log %s)\n", paint(stderr, styleGreen, "started"), paint(stderr, styleDim, logPath(c.state)))
 		}
 		c.conn = client
 		return client, nil
 	}
-	client, err := awaitDaemon(c.ctx, c.state, 0, nil)
+	client, err := awaitDaemon(c.ctx, c.state, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -115,15 +115,16 @@ func (c *cli) connect() (*admin.Client, error) {
 }
 
 // startDaemon spawns a detached `ovnfs serve` and waits until its admin socket
-// completes a handshake. Starts on one state directory take turns; the pid is 0
-// when an earlier start's daemon answers instead.
-func startDaemon(ctx context.Context, state, mount string) (*admin.Client, int, error) {
+// completes a handshake. Starts on one state directory take turns; started is
+// false when an earlier start's daemon answers instead.
+func startDaemon(ctx context.Context, state, mount string) (client *admin.Client, started bool, err error) {
 	lock, err := lockDaemon(state)
 	if err != nil {
-		return nil, 0, err
+		return nil, false, err
 	}
 	defer lock.Close()
-	return spawnDaemon(ctx, state, mount, nil)
+	client, pid, err := spawnDaemon(ctx, state, mount, nil)
+	return client, pid != 0, err
 }
 
 // lockDaemon creates the state directory and waits for its start lock, held
@@ -151,7 +152,7 @@ func spawnDaemon(ctx context.Context, state, mount string, overrides []string) (
 		return nil, 0, fmt.Errorf("resolving mount %s: %w", mount, err)
 	}
 	if accepting(state) {
-		client, err := awaitDaemon(ctx, state, 0, nil)
+		client, err := awaitDaemon(ctx, state, nil)
 		return client, 0, err
 	}
 	log, err := os.OpenFile(logPath(state), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
@@ -168,6 +169,11 @@ func spawnDaemon(ctx context.Context, state, mount string, overrides []string) (
 	args = append(args, overrides...)
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = state // never retain a cwd inside a mount that restart may replace
+	// The detached daemon outlives this CLI. Do not let omp's bash session
+	// claim it as a leftover process when the session ends.
+	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, "OMP_BASH_SESSION=")
+	})
 	cmd.Stdin = nil // exec connects a nil Stdin to the null device
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = detachedProcess()
@@ -177,7 +183,7 @@ func spawnDaemon(ctx context.Context, state, mount string, overrides []string) (
 	pid := cmd.Process.Pid
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	client, err := awaitDaemon(ctx, state, pid, exited)
+	client, err := awaitDaemon(ctx, state, exited)
 	return client, pid, err
 }
 
@@ -185,11 +191,11 @@ func spawnDaemon(ctx context.Context, state, mount string, overrides []string) (
 // serveLoadWait while the daemon loads its state, and saying so on stderr
 // after loadNotice. With exited nil the daemon is already listening, and a
 // failed dial ends the wait. Otherwise the daemon is the serve this client
-// started (pid): dials retry until its socket appears, and its exit ends the wait.
-func awaitDaemon(ctx context.Context, state string, pid int, exited <-chan error) (*admin.Client, error) {
+// started: dials retry until its socket appears, and its exit ends the wait.
+func awaitDaemon(ctx context.Context, state string, exited <-chan error) (*admin.Client, error) {
 	name := "ovnfs"
-	if pid != 0 {
-		name = fmt.Sprintf("ovnfs serve (pid %d)", pid)
+	if exited != nil {
+		name = "ovnfs serve"
 	}
 	type dialed struct {
 		client *admin.Client

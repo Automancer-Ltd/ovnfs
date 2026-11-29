@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,13 @@ import (
 // one fails instead of running the tests again in a child process.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		if value, ok := os.LookupEnv("OMP_BASH_SESSION_TEST"); ok {
+			if _, inherited := os.LookupEnv("OMP_BASH_SESSION"); inherited {
+				fmt.Fprintln(os.Stderr, "serve inherited OMP_BASH_SESSION")
+			} else {
+				fmt.Fprintln(os.Stderr, value)
+			}
+		}
 		os.Exit(3)
 	}
 	os.Exit(m.Run())
@@ -42,16 +50,42 @@ func TestStartWaitsForALoadingDaemon(t *testing.T) {
 	time.AfterFunc(time.Second, func() { srv.Ready(admin.Welcome{Version: 1}, nil, nil) })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	client, pid, err := startDaemon(ctx, state, filepath.Join(state, "mnt"))
+	client, started, err := startDaemon(ctx, state, filepath.Join(state, "mnt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	if pid != 0 {
-		t.Fatalf("started serve pid %d, want none", pid)
+	if started {
+		t.Fatal("started serve despite reusing the listening daemon")
 	}
 	if client.Welcome().Version != 1 {
 		t.Fatal("missing welcome")
+	}
+}
+
+func TestAutoStartDetachesFromBashSession(t *testing.T) {
+	// A short path: a Unix socket path is limited to about 100 bytes.
+	state, err := os.MkdirTemp("", "ovnfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(state) })
+	const marker = "session-owner"
+	const diagnostic = "test serve diagnostic from an inherited variable"
+	t.Setenv("OMP_BASH_SESSION", marker)
+	t.Setenv("OMP_BASH_SESSION_TEST", diagnostic)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c := &cli{ctx: ctx, state: state, mount: filepath.Join(state, "mnt"), autostart: true}
+	defer c.close()
+	if _, err := c.client(); err == nil {
+		t.Fatal("auto-start succeeded despite serve exiting")
+	} else if text := err.Error(); !strings.Contains(text, "ovnfs serve exited before accepting connections") ||
+		!strings.Contains(text, logPath(state)) || !strings.Contains(text, diagnostic) || strings.Contains(text, "pid ") {
+		t.Fatalf("unexpected auto-start failure: %v", err)
+	}
+	if got := os.Getenv("OMP_BASH_SESSION"); got != marker {
+		t.Fatalf("auto-start changed the parent session marker to %q", got)
 	}
 }
 
@@ -74,7 +108,7 @@ func TestClientQuotesLogOfAFailedLoad(t *testing.T) {
 	time.AfterFunc(200*time.Millisecond, func() { l.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	client, err := awaitDaemon(ctx, state, 0, nil)
+	client, err := awaitDaemon(ctx, state, nil)
 	if err == nil {
 		client.Close()
 		t.Fatal("hello answered by a daemon that never loaded")
