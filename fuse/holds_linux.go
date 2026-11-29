@@ -145,6 +145,12 @@ func (s *Server) Holds(slot uint16) (handles, inflight, lookups uint64, ok bool)
 	return uint64(max(h.handles.Load(), 0)), uint64(max(h.inflight.Load(), 0)), lookups, !broken
 }
 
+// Prunes reports whether the kernel takes FUSE_NOTIFY_PRUNE, without which
+// an idle checkout's cached inodes stay until memory pressure evicts them.
+func (s *Server) Prunes() bool {
+	return s.srv.KernelSettings().SupportsNotify(gofuse.NOTIFY_PRUNE) && !s.fs.noPrune.Load()
+}
+
 // Since is when the mount started serving: holds are counted from then.
 func (s *Server) Since() time.Time { return s.since }
 
