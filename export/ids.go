@@ -45,6 +45,16 @@ func splitFileID(fid uint64) (uint16, ident.ID) {
 	return uint16(fid >> ident.Bits), ident.ID(fid & identityMask)
 }
 
+// Slots bounds the checkout slots a file id can name: twelve bits.
+const Slots = 1 << (53 - ident.Bits)
+
+// SlotOf returns the checkout slot file id fid packs; 0 for the export's
+// virtual root and its marker, which belong to no checkout.
+func SlotOf(fid uint64) uint16 {
+	slot, _ := splitFileID(fid)
+	return slot
+}
+
 // slotIDs returns the first and last file id a checkout in slot can have.
 func slotIDs(slot uint16) (first, last uint64) {
 	first = uint64(slot) << ident.Bits

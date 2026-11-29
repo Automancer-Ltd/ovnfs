@@ -750,6 +750,7 @@ func (r *Registry) prepareCheckout(name, dir string, b *baseRecord, layers []*ov
 	}
 	h.fs = fs
 	h.generation.Store(1)
+	h.use.Store(useSeed())
 	return h, nil
 }
 
@@ -1294,6 +1295,7 @@ func (r *Registry) stillLiveLocked(h *checkoutRecord) error {
 // failure it holds neither.
 func (r *Registry) freezeAndLock(h *checkoutRecord) error {
 	h.freeze.Lock()
+	h.use.Add(1)
 	r.mu.Lock()
 	if err := r.stillLiveLocked(h); err != nil {
 		r.mu.Unlock()

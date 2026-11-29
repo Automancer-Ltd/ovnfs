@@ -2,10 +2,12 @@ package fuse
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"time"
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/stencil-hq/ovnfs/export"
@@ -15,6 +17,8 @@ import (
 // Server is an active FUSE mount of the export root.
 type Server struct {
 	srv        *gofuse.Server
+	fs         *exportFS
+	since      time.Time // when the mount started serving
 	mountpoint string
 	abort      *os.File // this connection's fusectl abort file; nil without fusectl
 }
@@ -41,7 +45,8 @@ func Mount(e *export.Export, mountpoint string, opts Options) (*Server, error) {
 	if !opts.Atime {
 		options = append(options, "noatime")
 	}
-	srv, err := gofuse.NewServer(newExportFS(e.Nodes()), mountpoint, &gofuse.MountOptions{
+	xfs := newExportFS(e.Nodes())
+	srv, err := gofuse.NewServer(xfs, mountpoint, &gofuse.MountOptions{
 		AllowOther: opts.AllowOther,
 		FsName:     fsName,
 		Name:       "ovnfs",
@@ -57,6 +62,10 @@ func Mount(e *export.Export, mountpoint string, opts Options) (*Server, error) {
 		srv.Unmount()
 		return nil, fmt.Errorf("fuse: mount %s: %w", mountpoint, err)
 	}
+	since := time.Now()
+	stop := make(chan struct{})
+	go func() { srv.Wait(); close(stop) }()
+	go xfs.pruneIdle(stop, cmp.Or(opts.PruneDelay, DefaultPruneDelay))
 	// fusectl names a connection by its mount's device number in the kernel's
 	// encoding (major<<20 | minor). The file stays open: once the connection
 	// is gone a write to it is a no-op, where the path could by then name a
@@ -67,7 +76,7 @@ func Mount(e *export.Export, mountpoint string, opts Options) (*Server, error) {
 	if err := unix.Statx(unix.AT_FDCWD, mountpoint, unix.AT_STATX_DONT_SYNC, 0, &stx); err == nil {
 		abort, _ = os.OpenFile(fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", stx.Dev_major<<20|stx.Dev_minor), os.O_WRONLY, 0)
 	}
-	return &Server{srv: srv, mountpoint: mountpoint, abort: abort}, nil
+	return &Server{srv: srv, fs: xfs, since: since, mountpoint: mountpoint, abort: abort}, nil
 }
 
 // detachDead lazily unmounts mountpoint when it is a FUSE mount whose server

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,8 +25,9 @@ const rootID = gofuse.FUSE_ROOT_ID
 const openMask = os.O_RDONLY | os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC
 
 // exportFS answers raw FUSE requests from the export, using stable export file
-// ids as kernel node ids. Ids persist, so lookups need no reference counts and FORGET
-// is a no-op, as with NFS file handles.
+// ids as kernel node ids. Ids persist, so resolving a node needs no reference
+// counts, as with NFS file handles; lookups and FORGET are counted only to tell
+// which checkouts the kernel still holds (see viewHolds).
 type exportFS struct {
 	gofuse.RawFileSystem
 	nodes  *export.Nodes
@@ -37,6 +39,9 @@ type exportFS struct {
 	mu      sync.Mutex
 	next    uint64
 	handles map[uint64]any
+
+	views   viewHolds   // what the kernel holds in each checkout
+	noPrune atomic.Bool // the kernel has no FUSE_NOTIFY_PRUNE
 }
 
 // fileHandle is an open regular file and the node it was opened through.
@@ -117,6 +122,8 @@ func (x *exportFS) entry(p string, out *gofuse.EntryOut) gofuse.Status {
 	x.fill(&out.Attr, ino, info)
 	out.SetEntryTimeout(TTL)
 	out.SetAttrTimeout(attrTTL(&out.Attr))
+	// Every caller replies OK once entry does, which gives the kernel a reference.
+	x.held(ino)
 	return gofuse.OK
 }
 
@@ -225,8 +232,11 @@ func errno(err error) gofuse.Status {
 	return gofuse.EIO
 }
 
-// add registers an open handle and returns its kernel file handle.
-func (x *exportFS) add(h any) uint64 {
+// add registers an open handle of node ino and returns its kernel file handle.
+func (x *exportFS) add(ino uint64, h any) uint64 {
+	if v := x.views.of(ino); v != nil {
+		v.handles.Add(1)
+	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.next++
@@ -253,9 +263,21 @@ func (x *exportFS) dir(fh uint64) *dirHandle {
 // drop forgets fh and returns what it referred to.
 func (x *exportFS) drop(fh uint64) any {
 	x.mu.Lock()
-	h := x.handles[fh]
+	h, ok := x.handles[fh]
 	delete(x.handles, fh)
 	x.mu.Unlock()
+	if ok {
+		var ino uint64
+		switch h := h.(type) {
+		case *fileHandle:
+			ino = h.ino
+		case *dirHandle:
+			ino = h.ino
+		}
+		if v := x.views.of(ino); v != nil {
+			v.handles.Add(-1)
+		}
+	}
 	return h
 }
 
@@ -288,6 +310,7 @@ func (x *exportFS) created(p string, mode uint32, caller *gofuse.Caller, out *go
 
 // Lookup resolves one name and returns its stable file id.
 func (x *exportFS) Lookup(_ <-chan struct{}, in *gofuse.InHeader, name string, out *gofuse.EntryOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	p, st := x.child(in.NodeId, name)
 	if !st.Ok() {
 		return st
@@ -299,6 +322,7 @@ func (x *exportFS) Lookup(_ <-chan struct{}, in *gofuse.InHeader, name string, o
 // node once its name is gone (unlinked or replaced while open). The kernel
 // sends no file handle for fstat(2), so any open handle of the node serves.
 func (x *exportFS) GetAttr(_ <-chan struct{}, in *gofuse.GetAttrIn, out *gofuse.AttrOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	return x.attr(in.NodeId, in.Fh(), in.Flags()&gofuse.FUSE_GETATTR_FH != 0, out)
 }
 
@@ -351,6 +375,7 @@ func (x *exportFS) stat(ino uint64) (os.FileInfo, gofuse.Status) {
 // SetAttr applies truncate, chmod, chown, and utimens in that order. Only
 // truncation works through an open file once the node's name is gone.
 func (x *exportFS) SetAttr(_ <-chan struct{}, in *gofuse.SetAttrIn, out *gofuse.AttrOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	fh, hasFh := in.GetFh()
 	if size, ok := in.GetSize(); ok {
 		if err := x.truncate(in.NodeId, fh, hasFh, int64(size)); err != nil {
@@ -429,6 +454,7 @@ func (x *exportFS) utimens(p string, atime time.Time, aok bool, mtime time.Time,
 
 // Mknod creates regular files, sockets and FIFOs.
 func (x *exportFS) Mknod(_ <-chan struct{}, in *gofuse.MknodIn, name string, out *gofuse.EntryOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	p, st := x.child(in.NodeId, name)
 	if !st.Ok() {
 		return st
@@ -456,6 +482,7 @@ func (x *exportFS) Mknod(_ <-chan struct{}, in *gofuse.MknodIn, name string, out
 
 // Mkdir creates one directory, failing if the name exists.
 func (x *exportFS) Mkdir(_ <-chan struct{}, in *gofuse.MkdirIn, name string, out *gofuse.EntryOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	p, st := x.child(in.NodeId, name)
 	if !st.Ok() {
 		return st
@@ -483,6 +510,7 @@ func (x *exportFS) Rmdir(_ <-chan struct{}, in *gofuse.InHeader, name string) go
 
 // remove checks the entry kind that unlink(2) or rmdir(2) requires, then removes it.
 func (x *exportFS) remove(parent uint64, name string, dir bool) gofuse.Status {
+	defer x.leave(x.enter(parent))
 	p, st := x.child(parent, name)
 	if !st.Ok() {
 		return st
@@ -503,6 +531,8 @@ func (x *exportFS) remove(parent uint64, name string, dir bool) gofuse.Status {
 // Rename moves a name within one checkout; RENAME_NOREPLACE is honored and
 // RENAME_EXCHANGE is unsupported.
 func (x *exportFS) Rename(_ <-chan struct{}, in *gofuse.RenameIn, oldName, newName string) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
+	defer x.leave(x.enter(in.Newdir))
 	if in.Flags&^unix.RENAME_NOREPLACE != 0 {
 		return gofuse.EINVAL
 	}
@@ -526,6 +556,8 @@ func (x *exportFS) Rename(_ <-chan struct{}, in *gofuse.RenameIn, oldName, newNa
 
 // Link creates a hard link within one checkout.
 func (x *exportFS) Link(_ <-chan struct{}, in *gofuse.LinkIn, name string, out *gofuse.EntryOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
+	defer x.leave(x.enter(in.Oldnodeid))
 	from, _, err := x.nodes.Describe(in.Oldnodeid)
 	if err != nil {
 		return errno(err)
@@ -545,6 +577,7 @@ func (x *exportFS) Link(_ <-chan struct{}, in *gofuse.LinkIn, name string, out *
 
 // Symlink stores target verbatim.
 func (x *exportFS) Symlink(_ <-chan struct{}, in *gofuse.InHeader, target, name string, out *gofuse.EntryOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	p, st := x.child(in.NodeId, name)
 	if !st.Ok() {
 		return st
@@ -557,6 +590,7 @@ func (x *exportFS) Symlink(_ <-chan struct{}, in *gofuse.InHeader, target, name 
 
 // Readlink returns a symlink's stored target.
 func (x *exportFS) Readlink(_ <-chan struct{}, in *gofuse.InHeader) ([]byte, gofuse.Status) {
+	defer x.leave(x.enter(in.NodeId))
 	p, _, err := x.nodes.Describe(in.NodeId)
 	if err != nil {
 		return nil, errno(err)
@@ -574,6 +608,7 @@ func (x *exportFS) Access(<-chan struct{}, *gofuse.AccessIn) gofuse.Status { ret
 // Create creates and opens a regular file, or opens it if it already exists
 // and O_EXCL is absent, keeping its mode and owner.
 func (x *exportFS) Create(_ <-chan struct{}, in *gofuse.CreateIn, name string, out *gofuse.CreateOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	p, st := x.child(in.NodeId, name)
 	if !st.Ok() {
 		return st
@@ -594,24 +629,26 @@ func (x *exportFS) Create(_ <-chan struct{}, in *gofuse.CreateIn, name string, o
 		f.Close()
 		return st
 	}
-	out.Fh = x.add(&fileHandle{ino: out.NodeId, file: f, append: flags&os.O_APPEND != 0})
+	out.Fh = x.add(out.NodeId, &fileHandle{ino: out.NodeId, file: f, append: flags&os.O_APPEND != 0})
 	return gofuse.OK
 }
 
 // Open opens an existing file. The kernel drops its page cache on every open
 // (no FOPEN_KEEP_CACHE), since snapshots and forks change files underneath.
 func (x *exportFS) Open(_ <-chan struct{}, in *gofuse.OpenIn, out *gofuse.OpenOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	flags := int(in.Flags) & openMask
 	f, _, _, err := x.nodes.OpenID(in.NodeId, flags)
 	if err != nil {
 		return errno(err)
 	}
-	out.Fh = x.add(&fileHandle{ino: in.NodeId, file: f, append: flags&os.O_APPEND != 0})
+	out.Fh = x.add(in.NodeId, &fileHandle{ino: in.NodeId, file: f, append: flags&os.O_APPEND != 0})
 	return gofuse.OK
 }
 
 // Read reads at the kernel's offset.
 func (x *exportFS) Read(_ <-chan struct{}, in *gofuse.ReadIn, buf []byte) (gofuse.ReadResult, gofuse.Status) {
+	defer x.leave(x.enter(in.NodeId))
 	f := x.file(in.Fh)
 	if f == nil {
 		return nil, gofuse.EBADF
@@ -631,6 +668,7 @@ func (x *exportFS) Write(cancel <-chan struct{}, in *gofuse.WriteIn, data []byte
 // Writev writes at the kernel's offset, or at the current end of file for
 // O_APPEND handles, where the kernel's cached size may be stale.
 func (x *exportFS) Writev(_ <-chan struct{}, in *gofuse.WriteIn, data [][]byte) (uint32, gofuse.Status) {
+	defer x.leave(x.enter(in.NodeId))
 	f := x.file(in.Fh)
 	if f == nil {
 		return 0, gofuse.EBADF
@@ -666,6 +704,7 @@ func (x *exportFS) Flush(<-chan struct{}, *gofuse.FlushIn) gofuse.Status { retur
 
 // Fsync makes an open file's data durable.
 func (x *exportFS) Fsync(_ <-chan struct{}, in *gofuse.FsyncIn) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	f := x.file(in.Fh)
 	if f == nil {
 		return gofuse.EBADF
@@ -678,6 +717,7 @@ func (x *exportFS) Fsync(_ <-chan struct{}, in *gofuse.FsyncIn) gofuse.Status {
 
 // Release closes an open file.
 func (x *exportFS) Release(_ <-chan struct{}, in *gofuse.ReleaseIn) {
+	defer x.leave(x.enter(in.NodeId))
 	if f, ok := x.drop(in.Fh).(*fileHandle); ok {
 		f.file.Close()
 	}
@@ -685,6 +725,7 @@ func (x *exportFS) Release(_ <-chan struct{}, in *gofuse.ReleaseIn) {
 
 // OpenDir snapshots a directory listing for offset-stable reads.
 func (x *exportFS) OpenDir(_ <-chan struct{}, in *gofuse.OpenIn, out *gofuse.OpenOut) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	p, st := x.path(in.NodeId)
 	if !st.Ok() {
 		return st
@@ -693,7 +734,7 @@ func (x *exportFS) OpenDir(_ <-chan struct{}, in *gofuse.OpenIn, out *gofuse.Ope
 	if err := x.list(d); err != nil {
 		return errno(err)
 	}
-	out.Fh = x.add(d)
+	out.Fh = x.add(in.NodeId, d)
 	return gofuse.OK
 }
 
@@ -745,6 +786,7 @@ func (x *exportFS) ReadDirPlus(_ <-chan struct{}, in *gofuse.ReadIn, out *gofuse
 
 // readDir resumes the listing at the kernel's offset, refreshing it on rewind.
 func (x *exportFS) readDir(in *gofuse.ReadIn, out *gofuse.DirEntryList, plus bool) gofuse.Status {
+	defer x.leave(x.enter(in.NodeId))
 	d := x.dir(in.Fh)
 	if d == nil {
 		return gofuse.EBADF
@@ -792,10 +834,15 @@ func (x *exportFS) lookupEntry(dir string, e dirEntry, eo *gofuse.EntryOut) {
 	x.fill(&eo.Attr, e.ino, info)
 	eo.SetEntryTimeout(TTL)
 	eo.SetAttrTimeout(attrTTL(&eo.Attr))
+	// The kernel links every READDIRPLUS entry with a node id, or forgets it.
+	x.held(e.ino)
 }
 
 // ReleaseDir drops a directory snapshot.
-func (x *exportFS) ReleaseDir(in *gofuse.ReleaseIn) { x.drop(in.Fh) }
+func (x *exportFS) ReleaseDir(in *gofuse.ReleaseIn) {
+	defer x.leave(x.enter(in.NodeId))
+	x.drop(in.Fh)
+}
 
 // FsyncDir is a no-op: directory changes are applied synchronously.
 func (x *exportFS) FsyncDir(<-chan struct{}, *gofuse.FsyncIn) gofuse.Status { return gofuse.OK }
