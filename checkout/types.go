@@ -182,6 +182,13 @@ type Config struct {
 	// Stats records what the registry's background work and each checkout's
 	// file calls cost (see package stats); nil records nothing.
 	Stats *stats.Recorder
+	// ViewSettle is how long after the file server starts counting
+	// ([Registry.SetViewProbe]) every checkout's use reads unknown; 0 means
+	// DefaultViewSettle.
+	ViewSettle time.Duration
+	// Reclaimable names the trees reclaim may remove: a reclaimed path must
+	// end in one of them. nil means DefaultReclaimable; empty allows none.
+	Reclaimable []string
 }
 
 // Registry owns the live checkout namespace and all retained snapshot objects.
@@ -189,6 +196,7 @@ type Registry struct {
 	mu           sync.RWMutex
 	config       Config
 	writeBarrier atomic.Pointer[func(context.Context) (func(), error)] // NFS write-behind; installed before serving
+	probe        atomic.Pointer[probeBox]                              // the file server counting what holds each checkout; nil: none
 	mounts       []string                                              // config.Mount and its resolved spelling; see underMount
 	store        *store.Store
 	node         string
@@ -256,13 +264,19 @@ type checkoutRecord struct {
 	// file calls keep the overlay busy too (see upperState.empty).
 	freeze     sync.RWMutex
 	generation atomic.Uint64
-	retired    atomic.Bool
-	merge      sync.Mutex   // serializes apply and pull, which rewrite meta.MergeBases; taken before freeze and Registry.mu
-	git        gitCache     // stored files of the private git directory, for the next snapshot
-	wrote      atomic.Int64 // unix nanoseconds of the last change through the checkout's folder (see Session.Touch), raised to later git changes Registry.touched finds; 0 for none
-	caches     *base.Caches // the cache snapshot meta.Caches names; nil on remote bases and while prepared (see useCaches)
-	calls      *stats.Timer // the file calls made while registered (see Session); nil before, and without Config.Stats
-	staleSeen  time.Time    // r.mu: Touched as of the last look that found meta.Stale held (see lookStale); zero for none
+	// use is the checkout's public generation (api.Use.Generation): every
+	// file call and every operation on the checkout raises it. It starts at
+	// the daemon clock in microseconds when the record is made, so it never
+	// goes down while the checkout exists, across daemon restarts too.
+	use       atomic.Uint64
+	sessions  atomic.Int64 // file calls holding freeze shared now (see Session)
+	retired   atomic.Bool
+	merge     sync.Mutex   // serializes apply and pull, which rewrite meta.MergeBases; taken before freeze and Registry.mu
+	git       gitCache     // stored files of the private git directory, for the next snapshot
+	wrote     atomic.Int64 // unix nanoseconds of the last change through the checkout's folder (see Session.Touch), raised to later git changes Registry.touched finds; 0 for none
+	caches    *base.Caches // the cache snapshot meta.Caches names; nil on remote bases and while prepared (see useCaches)
+	calls     *stats.Timer // the file calls made while registered (see Session); nil before, and without Config.Stats
+	staleSeen time.Time    // r.mu: Touched as of the last look that found meta.Stale held (see lookStale); zero for none
 }
 
 // snapRecord retains its full stack until explicitly dropped.
@@ -326,6 +340,8 @@ func (s *Session) pin(h *checkoutRecord) {
 	s.FS = h.fs
 	s.Gen = h.generation.Load()
 	s.record = h
+	h.sessions.Add(1)
+	h.use.Add(1)
 	s.began = h.calls.Start()
 	s.resume = nil
 	s.done.Store(false)
@@ -351,6 +367,7 @@ func (s *Session) Touch() {
 func (s *Session) Done() {
 	if s != nil && s.record != nil && s.done.CompareAndSwap(false, true) {
 		s.record.calls.Since(s.began)
+		s.record.sessions.Add(-1)
 		s.record.freeze.RUnlock()
 		if s.resume != nil {
 			s.resume()
