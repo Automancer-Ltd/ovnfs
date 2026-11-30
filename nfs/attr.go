@@ -94,6 +94,19 @@ func (s *Server) lstatID(id uint64, p string) (os.FileInfo, error) {
 	return info, err
 }
 
+// lookup describes the entry at p, without following a final symlink, and
+// returns its id, through [LookupBackend] where the backend has it.
+func (s *Server) lookup(p string) (os.FileInfo, uint64, error) {
+	if lb, ok := s.FS.(LookupBackend); ok {
+		return lb.Lookup(p)
+	}
+	info, err := s.FS.Lstat(p)
+	if err != nil {
+		return nil, 0, err
+	}
+	return info, s.FS.IDOf(p, info), nil
+}
+
 // statAt describes the file at p, without following a final symlink, for
 // callers that hold its path but not its id.
 func (s *Server) statAt(p string) (attrs, error) {

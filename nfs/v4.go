@@ -498,14 +498,14 @@ func (x *v4compound) lookup() status {
 	// An entry found shows the current file is a directory; only a miss
 	// needs to tell NFS4ERR_NOTDIR from the entry's absence.
 	p := v4Join(cur.path, name)
-	info, err := x.s.FS.Lstat(p)
+	_, id, err := x.s.lookup(p)
 	if err != nil {
 		if st := x.s.dir4(cur.path); st != stOK {
 			return st
 		}
 		return statusOf(err)
 	}
-	x.setCurrent(x.s.FS.IDOf(p, info), p)
+	x.setCurrent(id, p)
 	return stOK
 }
 

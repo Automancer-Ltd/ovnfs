@@ -62,6 +62,16 @@ type Backend interface {
 	Statfs() (smb.Statfs, error)
 }
 
+// LookupBackend is optionally implemented by a Backend that remembers where a
+// lookup found an entry. Lookup is Lstat of p that also returns the id IDOf
+// would; Path then resolves that id to p without resolving it afresh, until
+// anything could have moved it. LOOKUP uses it: a client's next calls name
+// the handle it just looked up (ACCESS, READDIR, READ, and LOOKUPs below a
+// directory), and resolving each afresh cost more than the lookup itself.
+type LookupBackend interface {
+	Lookup(p string) (os.FileInfo, uint64, error)
+}
+
 // VanishedBackend is optionally implemented by a Backend whose fenced cache
 // entries can leave the view when the host changes or removes them while
 // clients still hold their handles. VanishedInfo reports the pre-fence

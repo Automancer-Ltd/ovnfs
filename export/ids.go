@@ -4,12 +4,14 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"strings"
 	"syscall"
 
 	"github.com/go-git/go-billy/v5"
 
 	"github.com/stencil-hq/ovnfs/checkout"
 	"github.com/stencil-hq/ovnfs/internal/ident"
+	"github.com/stencil-hq/ovnfs/overlay"
 	"github.com/stencil-hq/ovnfs/smb"
 )
 
@@ -112,6 +114,46 @@ func (r *Router) id(p string) uint64 {
 // entry has that id. The virtual root's entries have life 0. An id resolved
 // before, with nothing moved or removed since, costs no syscall ([pathCache]).
 func (r *Router) locate(fid uint64) (p string, life uint32, ok bool) { return r.find(fid, true) }
+
+// lookup is Lstat of export path name that also returns the file id of the
+// entry it describes (as idOf does) and caches that resolution, so that
+// locate answers the id with name, as if it had resolved it: a protocol
+// client names the entries it looked up next, and resolving one afresh
+// ([overlay.FS.Locate]) costs several syscalls where the lookup cost one.
+func (r *Router) lookup(name string) (os.FileInfo, uint64, error) {
+	at := overlay.Clean(name)
+	co, p, _ := strings.Cut(at, "/")
+	if co == "" || marker(co, p) {
+		info, err := r.Lstat(name)
+		if err != nil {
+			return nil, 0, err
+		}
+		return info, r.idOf(name, info), nil
+	}
+	var s checkout.Session
+	if err := r.enter(co, "stat", name, &s); err != nil {
+		return nil, 0, err
+	}
+	defer s.Done()
+	// Read before the lookup, as in find: a change from here on
+	// invalidates the resolution cached.
+	names, invalid := s.FS.Names(), r.paths.invalid.Load()
+	info, err := s.FS.Lstat(p)
+	if err != nil {
+		return nil, 0, err
+	}
+	if p == "" {
+		info = checkoutRootInfo{FileInfo: info, name: co}
+	}
+	slot, life, ok := r.reg.Slot(co)
+	id, known := ident.Of(info)
+	if !ok || !known {
+		return info, 0, nil
+	}
+	fid := fileID(slot, id)
+	r.paths.put(fid, at, s.FS, life, names, invalid)
+	return info, fid, nil
+}
 
 // relocate is [Router.locate] for a caller that found the path locate
 // returned no longer holding fid's entry: it resolves fid afresh. A

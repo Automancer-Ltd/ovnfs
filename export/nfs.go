@@ -61,6 +61,17 @@ func (n *nfsFS) Path(id, gen uint64) (string, bool) {
 	return p, true
 }
 
+// Lookup is Lstat of p that also returns the id of the entry it describes,
+// which Path then resolves to p without resolving it afresh (see
+// [nfs.LookupBackend]).
+func (n *nfsFS) Lookup(p string) (os.FileInfo, uint64, error) {
+	info, id, err := n.rt.lookup(p)
+	if err != nil {
+		return nil, 0, err
+	}
+	return n.linked(p, info), id, nil
+}
+
 // Relocate is Path resolving id afresh, for the server when the path Path
 // returned no longer holds the handle's file.
 func (n *nfsFS) Relocate(id, gen uint64) (string, bool) {
@@ -172,5 +183,8 @@ func (n *nfsFS) Rename(from, to string) error {
 	return n.Change.Chtimes(to, mtime, mtime)
 }
 
-// The adapter is a complete NFS backend.
-var _ nfs.Backend = (*nfsFS)(nil)
+// The adapter is a complete NFS backend that remembers its lookups.
+var (
+	_ nfs.Backend       = (*nfsFS)(nil)
+	_ nfs.LookupBackend = (*nfsFS)(nil)
+)

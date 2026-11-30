@@ -173,7 +173,7 @@ func (s *Server) lookup3(d *decoder, res *encoder) status {
 		}
 		child = path.Join(p, name)
 	}
-	info, err := s.FS.Lstat(child)
+	info, fid, err := s.lookup(child)
 	if err != nil {
 		if dir, derr := s.FS.Lstat(p); derr != nil {
 			return statusOf(derr)
@@ -182,7 +182,6 @@ func (s *Server) lookup3(d *decoder, res *encoder) status {
 		}
 		return statusOf(err)
 	}
-	fid := s.FS.IDOf(child, info)
 	if fid == 0 {
 		return stIO
 	}

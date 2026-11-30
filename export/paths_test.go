@@ -73,6 +73,34 @@ func TestNodesFollowTheirEntry(t *testing.T) {
 	}
 }
 
+// TestLookedUpIDsResolveWithoutLocating: the id a LOOKUP hands out resolves
+// to the path looked up without being resolved afresh. The client's next
+// calls name that id (ACCESS, READ, READDIR, LOOKUPs below a directory), and
+// resolving it afresh cost them more than the lookup itself (#101).
+func TestLookedUpIDsResolveWithoutLocating(t *testing.T) {
+	e := newTestExport(t)
+	n := e.NFS().(*nfsFS)
+	// Every round starts with nothing cached, as after any change.
+	lookup := func() uint64 {
+		e.rt.paths.invalid.Add(1)
+		_, id, err := n.Lookup("co/source")
+		if err != nil || id == 0 {
+			t.Fatalf("Lookup: id %d (%v)", id, err)
+		}
+		return id
+	}
+	gen := n.Generation(lookup())
+	alone := testing.AllocsPerRun(50, func() { lookup() })
+	resolved := testing.AllocsPerRun(50, func() {
+		if p, ok := n.Path(lookup(), gen); !ok || p != "co/source" {
+			t.Fatalf("looked-up id resolves to %q (%v)", p, ok)
+		}
+	})
+	if resolved != alone {
+		t.Fatalf("resolving a looked-up id allocates %v times: it was resolved afresh", resolved-alone)
+	}
+}
+
 // slotOf returns checkout name's export slot.
 func slotOf(t testing.TB, e *Export, name string) uint16 {
 	t.Helper()
