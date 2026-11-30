@@ -237,7 +237,7 @@ only the final dirty pages cross the protocol; this is buffered throughput,
 not physical-device bandwidth. This does not imply faster builds: measure cold
 and incremental compilation separately before switching a development workload.
 NFS remains the macOS default. SMB still lacks
-[hard links and durable handles](limitations.md). The native macOS SMB client
+[durable handles](limitations.md). The native macOS SMB client
 rejects hard links, so Rust copies artifacts that NFS can link. Without native
 named streams, macOS also uses AppleDouble files for xattrs such as provenance;
 these are real metadata reads, writes and locks, not dispensable failed probes.

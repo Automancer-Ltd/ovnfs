@@ -83,7 +83,8 @@ balanced result. Add `--project DIR` for a real Cargo workspace; see
 
 On macOS, `proto: smb` in the user file selects SMB's client write caching on
 the next `restart`; NFS remains the default. See the [frontend tradeoffs](platforms.md#smb),
-including SMB's lack of hard links and durable open handles. Changing protocols
+including the macOS SMB client's lack of hard links and SMB's lack of durable
+open handles. Changing protocols
 forces a new mount rather than retaining one that speaks the old protocol.
 
 By default a repository gets a git remote per checkout of it;

@@ -28,7 +28,7 @@ type testBackend struct {
 	mu         sync.Mutex
 	ids        map[string]uint64
 	next       uint64
-	refuseLink error // returned by Link when set, as for a link across checkouts
+	refuseLink error // returned by Link when set, as for a link across checkouts; under mu
 }
 
 // FileID assigns an identity that is unaffected by an overlay copy-up.
@@ -46,8 +46,11 @@ func (b *testBackend) FileID(name string) uint64 {
 
 // Link gives the new name its file's id, as the export's inode-backed ids do.
 func (b *testBackend) Link(oldname, newname string) error {
-	if b.refuseLink != nil {
-		return b.refuseLink
+	b.mu.Lock()
+	refuse := b.refuseLink
+	b.mu.Unlock()
+	if refuse != nil {
+		return refuse
 	}
 	id := b.FileID(oldname)
 	if err := b.FS.Link(oldname, newname); err != nil {
@@ -510,9 +513,14 @@ func TestSMBHardLink(t *testing.T) {
 	source := mustOpen(t, c, "source", 1, 0x40)
 	c.expectStatus(c.link(source, "linked", false), wireSuccess)
 	c.expectStatus(c.link(source, "taken", false), wireCollision)
-	backend.refuseLink = syscall.EXDEV // as across checkouts: the target stays
+	refuseLink := func(err error) {
+		backend.mu.Lock()
+		backend.refuseLink = err
+		backend.mu.Unlock()
+	}
+	refuseLink(syscall.EXDEV) // as across checkouts: the target stays
 	c.expectStatus(c.link(source, "taken", true), 0xc00000d4)
-	backend.refuseLink = nil
+	refuseLink(nil)
 	linked := mustOpen(t, c, "linked", 1, 0x40)
 	c.expectStatus(c.write(linked, 0, []byte("linked")), wireSuccess)
 	readEquals(t, c, source, "linked data")
