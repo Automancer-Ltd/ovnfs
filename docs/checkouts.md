@@ -44,7 +44,8 @@ or a checkout from a snapshot points every submodule `.git` at its own private
 git directory, wherever the submodule was moved, and a deinitialized submodule
 stays without one.
 Submodules absorbed into such a submodule work the same way. Other nested
-repositories keep their `.git` as a local copy-on-write directory. A `--rev`
+repositories keep their `.git` as a frozen copy-on-write directory, even
+when other local paths are virtual. A `--rev`
 checkout starts with empty submodule directories; `git submodule update --init`
 inside it clones them into its private git directory.
 

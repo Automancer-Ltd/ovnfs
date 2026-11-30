@@ -21,18 +21,15 @@ import (
 	"github.com/stencil-hq/ovnfs/rules"
 )
 
-// A checkout of a local base never reads the folder's cache and local roots
-// (build output, dependency trees; secrets, large files) as they are now: a
-// cache snapshot fixes what it sees of them, so a host build writing the
-// folder hands no checkout newer output and no folder event invalidates one.
-// The two classes are fixed differently, by what they hold:
+// A cache snapshot controls which cache and local roots a checkout can see:
 //
 //   - Local roots (secrets, ignored files, large files) are virtual by default:
 //     reads forward straight to the folder with no copy, clone or lock until
 //     the checkout writes them. With local: frozen, the snapshot copies
 //     them below the base's state (cachesDir/ID/treeDir/ROOT), sharing blocks
 //     where the volume can (APFS clonefile(2), FICLONE, block cloning on ReFS)
-//     and copying bytes elsewhere, in the background.
+//     and copying bytes elsewhere, in the background. Nested Git roots
+//     are copied in either mode to keep their refs and index isolated.
 //   - Cache roots hold hundreds of thousands of files a checkout mostly never
 //     reads, so nothing of them is copied: the snapshot is a fence, the
 //     instant it began, and the checkout reads the folder's own entries that
@@ -40,18 +37,21 @@ import (
 //     state's volume; elsewhere cache roots start empty, as on remote bases,
 //     and are rebuilt in the checkout.
 //
-// A frozen snapshot is complete once rootsFile is written. A daemon stopped
-// before that retakes it on the next start, with a new fence. A virtual
-// snapshot needs a fence file only when the base has cache roots.
+// A snapshot with copies is complete once rootsFile is written. One stopped
+// before then is taken again on the next start. A virtual snapshot needs a
+// fence file only when the base has cache roots.
 const (
 	cachesDir = "caches"
 	treeDir   = "tree"
 	rootsFile = "roots.json"
 	fenceFile = "fence"
+	// Marks virtual snapshots with nested Git copies, even before rootsFile
+	// is written. Older virtual snapshots retain their original view.
+	nestedGitMarker = "nested-git"
 )
 
-// VirtualCachesPrefix identifies snapshots whose local roots forward directly
-// to the folder instead of being copied. Persisted as part of the snapshot ID.
+// VirtualCachesPrefix identifies snapshots whose ordinary local roots forward
+// directly to the folder. Persisted as part of the snapshot ID.
 const VirtualCachesPrefix = "cv_"
 
 // Directory copies share two slots across all bases. A snapshot with no
@@ -68,7 +68,7 @@ type Caches struct {
 	dir     string // the snapshot's directory below the base's state
 	tree    string // dir's treeDir, the root-relative image of the folder's local roots
 	files   *tree  // tree, resolving lookups below it
-	virtual bool   // local roots forward directly to the folder, not a copied tree
+	virtual bool   // ordinary local roots forward directly to the folder
 	// fence is where the view of the cache roots ends, set before the
 	// snapshot is served.
 	fence fence
@@ -111,7 +111,7 @@ func (b *Base) newCaches(id string) *Caches {
 	dir := filepath.Join(b.config.StateDir, cachesDir, id)
 	t := filepath.Join(dir, treeDir)
 	c := &Caches{id: id, dir: dir, tree: t, locator: newLocator(b.config.StateDir), virtual: strings.HasPrefix(id, VirtualCachesPrefix), listed: make(chan struct{}), done: make(chan struct{})}
-	if !c.virtual {
+	if !c.virtual || len(b.gitRoots) != 0 {
 		c.files = newTree(t)
 	}
 	folder, errFolder := volumeID(b.meta.Dir)
@@ -130,20 +130,28 @@ func (c *Caches) shared() bool { return c.fence.volume != 0 }
 // of id if present. The registry calls it when it
 // opens a checkout and the newest snapshot is stale or missing.
 func (b *Base) TakeCaches(id string) *Caches {
-	c := b.newCaches(id)
+	return b.takeCaches(b.newCaches(id))
+}
+
+func (b *Base) takeCaches(c *Caches) *Caches {
+	if c.virtual && c.files != nil {
+		if err := os.MkdirAll(filepath.Join(c.dir, nestedGitMarker), 0o700); err != nil {
+			b.fault(fmt.Sprintf("cache snapshot %s: marking nested Git copies: %v", c.id, err))
+		}
+	}
 	if c.shared() && (!c.virtual || len(b.fencedRoots) != 0) {
 		at, err := c.stamp()
 		if err != nil {
-			b.fault(fmt.Sprintf("cache snapshot %s: %v; cache roots start empty", id, err))
+			b.fault(fmt.Sprintf("cache snapshot %s: %v; cache roots start empty", c.id, err))
 		} else {
 			c.fence.at = at
 		}
 	}
-	if c.virtual {
+	if c.files == nil {
 		c.finish()
 	}
 	b.serve(c)
-	if !c.virtual {
+	if c.files != nil {
 		go c.take(b)
 	}
 	return c
@@ -229,27 +237,39 @@ func (b *Base) OpenCaches(id string) *Caches {
 		return c
 	}
 	c = b.newCaches(id)
-	if !c.virtual {
+	if c.files != nil {
 		data, err := os.ReadFile(filepath.Join(c.dir, rootsFile))
-		if err == nil {
-			err = json.Unmarshal(data, &c.roots)
+		if c.virtual && errors.Is(err, os.ErrNotExist) {
+			if _, markerErr := os.Stat(filepath.Join(c.dir, nestedGitMarker)); errors.Is(markerErr, os.ErrNotExist) {
+				c.files = nil // A virtual snapshot taken before nested Git roots were copied.
+			}
 		}
-		if err == nil {
-			err = c.files.open()
-		}
-		if err != nil {
-			return b.TakeCaches(id)
+		if c.files != nil {
+			if err == nil {
+				err = json.Unmarshal(data, &c.roots)
+			}
+			if err == nil {
+				err = c.files.open()
+			}
+			if err != nil {
+				return b.takeCaches(c)
+			}
 		}
 	}
 	if c.shared() {
 		c.fence.at = c.stamped()
-		if c.virtual && len(b.fencedRoots) != 0 && c.fence.at == 0 {
-			return b.TakeCaches(id)
+		if c.virtual && c.files == nil && len(b.fencedRoots) != 0 && c.fence.at == 0 {
+			return b.takeCaches(c)
 		}
 	}
 	c.finish()
 	b.serve(c)
 	return c
+}
+
+// copiesLocal reports whether to serve a local root from the snapshot's tree.
+func (c *Caches) copiesLocal(root string) bool {
+	return !c.virtual || c.files != nil && isNestedGitRoot(root)
 }
 
 // finish makes a snapshot with no pending copies immediately available.
@@ -338,9 +358,15 @@ func (c *Caches) take(b *Base) {
 		return
 	}
 	var dirs []string
-	for _, p := range b.cacheRoots {
-		if class, _ := b.Class(p); class != rules.Local {
-			continue
+	paths := b.cacheRoots
+	if c.virtual {
+		paths = b.gitRoots
+	}
+	for _, p := range paths {
+		if !c.virtual {
+			if class, _ := b.Class(p); class != rules.Local {
+				continue
+			}
 		}
 		info, ok := b.folderRoot(p)
 		if !ok {
@@ -536,7 +562,7 @@ func (c *Caches) dirsBelow(root, p string) bool {
 // known and, at or below one, copied. Cache roots are never waited for.
 func (c *Caches) await(b *Base, p string) {
 	<-c.listed
-	if _, root, class := b.find(p); root != "" && class == rules.Local {
+	if _, root, class := b.find(p); root != "" && class == rules.Local && c.copiesLocal(root) {
 		<-c.done
 	}
 }
@@ -544,28 +570,27 @@ func (c *Caches) await(b *Base, p string) {
 // snapshotted reports a class of roots a cache snapshot fixes.
 func snapshotted(class rules.Class) bool { return class == rules.Cache || class == rules.Local }
 
-// cacheRootsOf lists, sorted, the cache and local roots of capture index x.
-func cacheRootsOf(x *captureIndex) []string {
-	var roots []string
-	x.eachRoot(func(p string, class rules.Class) {
-		if snapshotted(class) {
-			roots = append(roots, p)
-		}
-	})
-	slices.Sort(roots)
-	return roots
-}
+// isNestedGitRoot matches the local roots the Git adapter records for an
+// independent nested repository's .git entry.
+func isNestedGitRoot(p string) bool { return strings.HasSuffix(p, "/.git") }
 
-// fencedRootsOf lists, sorted, the cache roots of capture index x.
-func fencedRootsOf(x *captureIndex) []string {
-	var roots []string
+// cacheRootsOf lists the roots participating in snapshots, split for virtual mode.
+func cacheRootsOf(x *captureIndex) (roots, fenced, nestedGit []string) {
 	x.eachRoot(func(p string, class rules.Class) {
+		if !snapshotted(class) {
+			return
+		}
+		roots = append(roots, p)
 		if class == rules.Cache {
-			roots = append(roots, p)
+			fenced = append(fenced, p)
+		} else if isNestedGitRoot(p) {
+			nestedGit = append(nestedGit, p)
 		}
 	})
 	slices.Sort(roots)
-	return roots
+	slices.Sort(fenced)
+	slices.Sort(nestedGit)
+	return roots, fenced, nestedGit
 }
 
 // CachesAffectedBy reports whether a folder change at p can make a frozen
@@ -573,26 +598,28 @@ func fencedRootsOf(x *captureIndex) []string {
 // a cache or local root, or above one, or "" (the whole folder, when events
 // were lost).
 func (b *Base) CachesAffectedBy(p string) bool {
-	return b.rootsAffectedBy(b.cacheRoots, p, snapshotted)
+	if _, root, class := b.find(p); root != "" && snapshotted(class) {
+		return true
+	}
+	return rootsBelow(b.cacheRoots, p)
 }
 
 // AffectedBy reports whether a folder change at p makes snapshot c stale.
-// A virtual snapshot ignores local-root edits since it reads them live.
+// A virtual snapshot ignores edits to ordinary local roots it reads live.
 func (c *Caches) AffectedBy(b *Base, p string) bool {
-	if c.virtual {
-		return b.rootsAffectedBy(b.fencedRoots, p, func(class rules.Class) bool { return class == rules.Cache })
+	if !c.virtual {
+		return b.CachesAffectedBy(p)
 	}
-	return b.CachesAffectedBy(p)
+	if _, root, class := b.find(p); root != "" && (class == rules.Cache || class == rules.Local && c.copiesLocal(root)) {
+		return true
+	}
+	return rootsBelow(b.fencedRoots, p) || c.files != nil && rootsBelow(b.gitRoots, p)
 }
 
-// rootsAffectedBy checks whether p is "", matches a root accepted by match,
-// or is an ancestor of any sorted entry in roots.
-func (b *Base) rootsAffectedBy(roots []string, p string, match func(rules.Class) bool) bool {
+// rootsBelow reports whether a sorted list contains a root strictly below p.
+func rootsBelow(roots []string, p string) bool {
 	if p == "" {
 		return len(roots) != 0
-	}
-	if _, root, class := b.find(p); root != "" && match(class) {
-		return true
 	}
 	prefix := p + "/"
 	i, _ := slices.BinarySearch(roots, prefix)

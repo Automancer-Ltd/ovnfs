@@ -605,6 +605,29 @@ func TestVirtualLocalForwardsLive(t *testing.T) {
 	gone(t, crossView, "cross-volume local dir child", "local/item")
 }
 
+func TestVirtualLocalCopiesNestedGitAcrossVolumes(t *testing.T) {
+	repo, dir := repository(t)
+	_, nested := repository(t)
+	top := filepath.Join(dir, "nested")
+	if err := os.Rename(nested, top); err != nil {
+		t.Fatal(err)
+	}
+	ref := runGit(t, top, "symbolic-ref", "HEAD")
+	commit := runGit(t, top, "rev-parse", "HEAD")
+	b, _ := createTestBase(t, repo, nil)
+
+	// Model the volume check rejecting the folder, as for cache roots above.
+	c := b.newCaches(VirtualCachesPrefix + "1")
+	c.fence = fence{}
+	view := b.Bottom(b.takeCaches(c))
+	if got := read(t, view, "nested/.git/HEAD"); got != "ref: "+ref+"\n" {
+		t.Errorf("cross-volume nested HEAD = %q, want ref to %s", got, ref)
+	}
+	if got := read(t, view, "nested/.git/"+ref); got != commit+"\n" {
+		t.Errorf("cross-volume nested ref = %q, want %s", got, commit)
+	}
+}
+
 // TestCachesAffectedBy marks a snapshot stale only for changes at, below or
 // above a cache or local root.
 func TestCachesAffectedBy(t *testing.T) {

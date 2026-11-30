@@ -399,7 +399,7 @@ func (v bottom) resolve(p string) (entry, error) {
 func (v bottom) below(p, root string, n uint32, class rules.Class, listing bool) (entry, error) {
 	switch {
 	case v.c == nil:
-	case class == rules.Local && v.c.virtual:
+	case class == rules.Local && !v.c.copiesLocal(root):
 		return v.live(p, root, n)
 	case class == rules.Local:
 		info, err := v.c.lstat(p, root, n, listing)

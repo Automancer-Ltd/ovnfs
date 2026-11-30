@@ -114,6 +114,8 @@ cloned when a checkout opens. If the checkout has not written the path, reads
 forward straight to the folder with no locks and no fence; host edits may show
 through until the checkout writes its own copy (copy-on-write into its upper).
 Local paths stay out of snapshots and transfers.
+Nested repositories' `.git` directories are always copied so their Git
+state stays in sync with their checked-out files.
 
 To opt into isolated, frozen local copies instead, run
 `ovnfs config set local frozen` then `ovnfs restart` (or
