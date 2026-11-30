@@ -1562,11 +1562,31 @@ func (r *Registry) keepCommits(ctx context.Context, name string) error {
 		name, what, name, name, name, them, note)
 }
 
+// staleID refuses the removal of h, with code "conflict", when the caller's id
+// (api.RmArgs.IfID) names another checkout that had its name.
+func staleID(h *checkoutRecord, id api.CheckoutID) error {
+	if id == "" || id == api.CheckoutID(h.meta.ID) {
+		return nil
+	}
+	return failure("conflict", "checkout %s has a different id; not removed", h.meta.Name)
+}
+
 // remove is Rm, except that with picked set it keeps a checkout whose Touched is
 // no longer picked, one changed since prune picked it, and reports false.
 func (r *Registry) remove(ctx context.Context, args api.RmArgs, picked time.Time) (bool, error) {
 	name := args.Checkout
 	if args.KeepCommits {
+		// A stale id means the caller inspected another checkout of this name:
+		// say so before naming this one's commits, whose --force hint would
+		// only lead to the id refusal.
+		r.mu.RLock()
+		h := r.checkouts[name]
+		r.mu.RUnlock()
+		if h != nil {
+			if err := staleID(h, args.IfID); err != nil {
+				return false, err
+			}
+		}
 		if err := r.keepCommits(ctx, name); err != nil {
 			return false, err
 		}
@@ -1596,10 +1616,10 @@ func (r *Registry) remove(ctx context.Context, args api.RmArgs, picked time.Time
 		return false, err
 	}
 	// The freeze lock waits out file calls in flight, so none touches it from here.
-	if args.IfID != "" && args.IfID != api.CheckoutID(h.meta.ID) {
+	if err := staleID(h, args.IfID); err != nil {
 		r.mu.Unlock()
 		h.freeze.Unlock()
-		return false, failure("conflict", "checkout %s has a different id; not removed", name)
+		return false, err
 	}
 	if !picked.IsZero() && !r.touched(h).Equal(picked) {
 		r.mu.Unlock()

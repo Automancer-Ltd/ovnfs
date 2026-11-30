@@ -393,6 +393,21 @@ func TestLandWithMarkersResolvesInTheFolder(t *testing.T) {
 	}
 }
 
+// TestRmReportsStaleIDBeforeCommits checks that a removal asked to keep commits,
+// with the id of an earlier checkout of the name, refuses for the id rather
+// than for the commits, whose --force hint would only meet the id refusal.
+func TestRmReportsStaleIDBeforeCommits(t *testing.T) {
+	f := newLandFixture(t, "HEAD")
+	f.commit("first", map[string]string{"a.txt": "A\n"})
+	err := f.reg.Rm(context.Background(), api.RmArgs{Checkout: "work", KeepCommits: true, IfID: "earlier"})
+	if coded, ok := errors.AsType[*Error](err); !ok || coded.Code != "conflict" || !strings.Contains(coded.Message, "different id") {
+		t.Fatalf("rm with a stale id of a checkout holding commits = %v, want the id conflict", err)
+	}
+	if len(f.ls().Checkouts) != 1 {
+		t.Fatal("the refused removal removed the checkout")
+	}
+}
+
 // TestRmKeepsUnsharedCommits checks that a removal asked to keep commits
 // refuses a checkout holding ones its folder's repository lacks, on a detached
 // HEAD too, naming how many and the newest, and removes it once they are
