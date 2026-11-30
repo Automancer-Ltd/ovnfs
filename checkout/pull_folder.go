@@ -96,6 +96,7 @@ func (r *Registry) PullFolder(ctx context.Context, args api.PullArgs) (api.PullR
 func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.PullArgs, capture, now map[string]store.File, bases folderBases) (reply api.PullReply, placed []string, err error) {
 	h.freeze.Lock()
 	defer h.freeze.Unlock()
+	h.use.Add(1)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.checkouts[args.Checkout] != h || h.retired.Load() {

@@ -272,6 +272,64 @@ removed checkouts. `ls` takes the same selection flags to preview a prune in
 full. `--no-diff` alone also picks
 checkouts just opened, before their first write; add `--idle` to spare them.
 
+## Is a checkout in use? Reclaiming space: `reclaim`
+
+`ls --json` (and `ls NAME --json`) says, for each checkout, whether anything
+uses it now:
+
+| Field | Meaning |
+|---|---|
+| `state` | `active`, `quiescent` or `unknown` |
+| `generation` | rises on every file call and every operation on the checkout (open, create, write, rename, unlink, lookups and reads too; snap, apply, land, pull, fork, reclaim); never goes down while the checkout exists. It starts near the daemon clock in microseconds, so it stays exact as a JSON double |
+| `open_handles` | files and directories of it the mount holds open |
+| `inflight` | file calls and operations running on it now |
+| `lookups` | inodes of it the kernel still holds: a process's working directory, an open file, a cached entry |
+| `observed_at` | daemon clock of the reading |
+
+A checkout is `quiescent` only when `open_handles`, `inflight` and `lookups`
+are all zero and no operation runs on it; `active` when any count is above
+zero; `unknown` when the daemon cannot vouch for the counts: for the first ten
+seconds after the mount starts (longer than the kernel's one-second cache, so
+no reference held through an earlier mount hides), on a frontend that cannot
+count kernel references (NFS and SMB, so macOS and Windows always read
+`unknown`), for a checkout ever shared with `ovnfs share` since the daemon
+started, or once a count is found inconsistent. Every fault reads `active` or
+`unknown`, never `quiescent`. `status --json` counts checkouts by state under
+`views`.
+
+The kernel keeps idle entries cached after their last use, each holding a
+lookup. So once a checkout has been idle ten seconds, the daemon asks the
+kernel to drop the cached inodes of it that nothing uses (`FUSE_NOTIFY_PRUNE`, FUSE
+protocol 7.45 and later). An inode still in use, such as a shell's working
+directory or an open file, is never dropped, so it keeps the checkout
+`active`. On an older kernel nothing is dropped and checkouts stay `active`
+until memory pressure evicts their entries.
+
+A reading is a hint, not a lock: a process may open the checkout right after.
+`reclaim` is the daemon-owned way to act on one:
+
+```
+ovnfs reclaim NAME --path node_modules [--path packages/app/node_modules ...] --if-generation N [--dry-run] [--json]
+```
+
+The daemon takes the checkout's exclusive lock (new file calls wait), checks
+that it is `quiescent` and its `generation` is still `N`, and otherwise
+releases the lock and answers `refused` with the current state and generation,
+exit status 3, having changed nothing. Then it moves each path its upper holds
+(the checkout's own writes) aside with one rename, reopens the checkout's
+overlay so its index and caches match, raises the generation and releases the
+lock; the trash reaper deletes the files later. It answers `reclaimed` with
+`reclaimed_bytes` (blocks of files with no name left elsewhere), the paths
+`removed`, those `absent` from the upper, and the new `generation`.
+`--dry-run` makes the same checks and count and answers `dry_run`. A path must
+end in a name on the `reclaim` list (`node_modules` unless configured), lie
+inside the checkout and name no `.git`, `.jj` or overlay marker. Only the
+upper is touched: where the folder or a lower layer holds the path (the
+folder's shared packages), that version shows through again, and another
+install rebuilds the rest. A daemon killed during a reclaim leaves each path
+whole or gone. `scripts/use-reclaim-e2e.sh BINARY DIR` proves these cases on a
+private Linux daemon.
+
 ## Search: `grep` and `glob`
 
 `grep PATTERN [DIR|CHECKOUT]` searches contents; `glob PATTERN [DIR|CHECKOUT]`

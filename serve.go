@@ -112,6 +112,8 @@ func serveDefaults(conf manifest.Daemon) kong.Option {
 		"git_remotes_default": cmp.Or(os.Getenv("OVNFS_GIT_REMOTES"), conf.GitRemotes, "true"),
 		"local_default":       cmp.Or(os.Getenv("OVNFS_LOCAL"), conf.Local, "virtual"),
 		"idle_exit_default":   cmp.Or(os.Getenv("OVNFS_IDLE_EXIT"), defaultIdleExit.String()),
+		"view_settle_default": cmp.Or(os.Getenv("OVNFS_VIEW_SETTLE"), checkout.DefaultViewSettle.String()),
+		"reclaim_default":     cmp.Or(os.Getenv("OVNFS_RECLAIM"), conf.Reclaim, strings.Join(checkout.DefaultReclaimable, ",")),
 	}
 }
 
@@ -128,6 +130,9 @@ type serveCmd struct {
 	NFSXattrs  bool     `name:"nfs-xattrs" help:"Keep the ._ files macOS NFS clients store extended attributes in; by default the daemon stores none and attributes last only in the client's cache." default:"${nfs_xattrs_default}" negatable:""`
 	GitRemotes bool     `help:"Give each source repository a git remote ovnfs/NAME per checkout of it." default:"${git_remotes_default}" negatable:""`
 	Local      string   `name:"local" help:"How local paths are served in new checkouts: virtual (default, read from the folder until written) or frozen (clone or copy at open)." default:"${local_default}" enum:"virtual,frozen"`
+
+	ViewSettle time.Duration `name:"view-settle" hidden:"" help:"How long after the mount starts every checkout's use reads unknown, and how long a checkout stays idle before the kernel is asked to drop its unused inodes." default:"${view_settle_default}"`
+	Reclaim    string        `name:"reclaim" help:"Names, comma-separated, of rebuildable trees reclaim may remove from checkouts; empty allows none." default:"${reclaim_default}"`
 
 	IdleExit time.Duration `name:"idle-exit" help:"Unmount and exit after this long with no checkouts and no admin connection; the next client starts another daemon. 0 never exits." default:"${idle_exit_default}"`
 }
@@ -247,6 +252,7 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	defer rec.Close() // after the registry's, whose final work it records
 	reg, err := checkout.Open(checkout.Config{State: state, Mount: mount, UserHome: userHome, Node: node, Emit: hub.emit, Fetch: lk.fetch, Search: lk.search,
 		Memory: mem, BlobCache: int64(cmd.BlobCache), GitRemotes: cmd.GitRemotes, FrozenLocal: cmd.Local == "frozen", Logf: log.Printf, Stats: rec,
+		ViewSettle: cmd.ViewSettle, Reclaimable: reclaimList(cmd.Reclaim),
 		Quiesce: func(ctx context.Context) (func(), error) {
 			if s := smbServer.Load(); s != nil {
 				return s.Quiesce(ctx)
@@ -306,9 +312,12 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	port := 0
 	release := func(force bool) error { return unmount(mount, force) }
 	if proto == "fuse" || proto == "winfsp" {
-		srv, mountErr := mountInProcess(proto, e, mount, cmd.Atime)
+		srv, mountErr := mountInProcess(proto, e, mount, cmd.Atime, cmd.ViewSettle)
 		if mountErr != nil {
 			return mountErr
+		}
+		if counted, ok := srv.(mountHolds); ok {
+			reg.SetViewProbe(viewProbe{mount: counted, shares: checkoutShares})
 		}
 		release = srv.Unmount
 		go func() { srv.Wait(); served <- fmt.Errorf("%s mount at %s ended", proto, mount) }()
@@ -545,7 +554,7 @@ type inProcessMount interface {
 }
 
 // mountInProcess mounts e at mount through FUSE or WinFsp; atime applies to FUSE.
-func mountInProcess(proto string, e *export.Export, mount string, atime bool) (inProcessMount, error) {
+func mountInProcess(proto string, e *export.Export, mount string, atime bool, settle time.Duration) (inProcessMount, error) {
 	if proto == "winfsp" {
 		if err := makeMountPoint(mount); err != nil {
 			return nil, fmt.Errorf("mount directory: %w", err)
@@ -556,7 +565,7 @@ func mountInProcess(proto string, e *export.Export, mount string, atime bool) (i
 		}
 		return srv, nil
 	}
-	srv, err := ovnfuse.Mount(e, mount, ovnfuse.Options{Atime: atime})
+	srv, err := ovnfuse.Mount(e, mount, ovnfuse.Options{Atime: atime, PruneDelay: settle})
 	if err != nil {
 		return nil, fmt.Errorf("mount: %w", err)
 	}

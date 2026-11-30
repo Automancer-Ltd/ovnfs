@@ -794,6 +794,52 @@ func (cmd *rmCmd) Run(c *cli) error {
 	return nil
 }
 
+// reclaimCmd has the daemon remove rebuildable trees from a quiescent
+// checkout's own writes, fenced by the generation the caller read from ls.
+// A refusal changes nothing and exits 3.
+type reclaimCmd struct {
+	Checkout     string   `arg:"" name:"CHECKOUT" help:"checkout to reclaim space from" completion-predictor:"checkout"`
+	Paths        []string `name:"path" required:"" help:"tree to remove, relative to the checkout root; it must end in a name on the reclaim list (node_modules by default); repeatable"`
+	IfGeneration uint64   `name:"if-generation" required:"" help:"the generation ls --json reported for the checkout: any use since then refuses"`
+	DryRun       bool     `name:"dry-run" help:"check and count only; change nothing"`
+}
+
+func (cmd *reclaimCmd) Run(c *cli) error {
+	client, err := c.client()
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(client.Welcome().Features, "reclaim") {
+		return fmt.Errorf("reclaim: the running daemon predates reclaim; restart it from this build")
+	}
+	r, err := call[api.ReclaimReply](c, "reclaim", api.ReclaimArgs{Checkout: cmd.Checkout, Paths: cmd.Paths, IfGeneration: cmd.IfGeneration, DryRun: cmd.DryRun})
+	if err != nil {
+		return err
+	}
+	if !c.json {
+		switch r.Result {
+		case api.ReclaimRefused:
+			fmt.Fprintf(stderr, "%s %s: %s (generation %d); nothing changed\n", paint(stderr, styleYellow, "refused"), paint(stderr, styleAccent, cmd.Checkout), r.Reason, r.Generation)
+		case api.ReclaimDryRun:
+			fmt.Fprintf(stderr, "would reclaim %s from %s: %s\n", humanBytes(int64(r.ReclaimedBytes)), paint(stderr, styleAccent, cmd.Checkout), orNone(r.Removed))
+		default:
+			fmt.Fprintf(stderr, "%s %s from %s: %s (generation %d)\n", paint(stderr, styleGreen, "reclaimed"), humanBytes(int64(r.ReclaimedBytes)), paint(stderr, styleAccent, cmd.Checkout), orNone(r.Removed), r.Generation)
+		}
+	}
+	if r.Result == api.ReclaimRefused {
+		return exitCode(3)
+	}
+	return nil
+}
+
+// orNone lists paths, or says there were none.
+func orNone(paths []string) string {
+	if len(paths) == 0 {
+		return "nothing the checkout's upper holds"
+	}
+	return strings.Join(paths, ", ")
+}
+
 // attachCmd offers a folder or checkout to another machine and prints where it appeared.
 type attachCmd struct {
 	Target    string `arg:"" optional:"" name:"DIR|CHECKOUT" help:"folder or checkout to attach (default .)" completion-predictor:"checkout"`

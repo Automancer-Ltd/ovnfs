@@ -8,6 +8,10 @@ import "time"
 // because a checkout's overlay changes underneath on snapshot, fork, and removal.
 const TTL = time.Second
 
+// DefaultPruneDelay is how long a checkout stays idle before the daemon asks
+// the kernel to drop the inodes of it that nothing uses (see viewHolds).
+const DefaultPruneDelay = 10 * time.Second
+
 // Options tunes one FUSE mount.
 type Options struct {
 	// AllowOther lets users other than the mounting one access the mount;
@@ -19,4 +23,7 @@ type Options struct {
 	Debug bool
 	// Atime lets the kernel update access times; off mounts noatime.
 	Atime bool
+	// PruneDelay is how long a checkout stays idle before the daemon asks the
+	// kernel to drop its unused inodes; 0 means DefaultPruneDelay.
+	PruneDelay time.Duration
 }

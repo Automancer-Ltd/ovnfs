@@ -276,6 +276,7 @@ env:
 | `nfs_xattrs` | boolean | user file only: keep the `._` files macOS NFS clients store extended attributes in (default false) |
 | `git_remotes` | boolean | user file only: give a repository a git remote `ovnfs/NAME` per checkout (default true) |
 | `local` | string | user file only: how new checkouts serve `local` paths — `virtual` (default, read live from the folder until written) or `frozen` (clone/copy at open) |
+| `reclaim` | string | user file only: names, comma-separated, of rebuildable trees `ovnfs reclaim` may remove from a checkout (default `node_modules`; empty allows none) |
 
 `rules` is a block scalar (`rules: |`) with one `<class> <predicate>` per line.
 Blank lines and lines starting with `#` are skipped; `#` after whitespace
@@ -331,7 +332,7 @@ ovnfs config edit --global
 The keys are `rules`, `cache.ROOT.rebuild`, `cache.ROOT.key`, `env.image`,
 `env.setup` and the daemon settings `state`, `mount`, `proto`, `memory`,
 `fsync`, `blob_cache`, `atime`, `nfs_io_size`, `nfs_nointr`, `nfs_xattrs`,
-`git_remotes` and `local`.
+`git_remotes`, `local` and `reclaim`.
 A cache root may hold dots (`cache.web/.next.key`) and matches its entry
 however it is spelled (`cache.web/dist.rebuild` finds `./web/dist`).
 `rules`, `env.setup` and
