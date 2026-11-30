@@ -99,3 +99,25 @@ func TestIgnoreUsesFrozenView(t *testing.T) {
 		t.Fatal("matcher read rules from live checkout")
 	}
 }
+
+// TestIgnoreTrimsTrailingSpacesLikeGit pins git's trim_trailing_spaces on lines
+// whose backslashes the cross-platform fixture above cannot name as files.
+func TestIgnoreTrimsTrailingSpacesLikeGit(t *testing.T) {
+	for line, want := range map[string]string{
+		`a  `:     `a`,
+		`a\ `:     `a\ `,
+		`a\  `:    `a\ `,
+		`a\ \ `:   `a\ \ `,
+		`a \ `:    `a \ `,
+		`a\\ `:    `a\\`,
+		`a\\\  `:  `a\\\ `,
+		"a\t ":    "a\t",
+		"a\\ \t ": "a\\ \t",
+		`a\`:      `a\`,
+		`\  `:     `\ `,
+	} {
+		if got := trimTrailingSpaces(line); got != want {
+			t.Errorf("trimTrailingSpaces(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
