@@ -100,10 +100,11 @@ type Base struct {
 	domains   *source.Domains
 	objectsMu sync.Mutex
 	objects   map[string]*git.Objects // object readers by work tree top
-	// cacheRoots lists the capture's cache and local roots, sorted;
-	// fencedRoots holds only the cache roots.
+	// Sorted roots that can affect all snapshots, the cache fence, or a
+	// nested Git copy, respectively.
 	cacheRoots  []string
 	fencedRoots []string
+	gitRoots    []string
 	proofs      dirProofs // folder directories proven real, for lookups below cache roots
 	mu          sync.Mutex
 	caches      map[string]*Caches // mu: the cache snapshots served, by id
@@ -278,7 +279,8 @@ func available(c Config, m Meta, repos []source.Repo) []source.Repo {
 // newBase serves an open capture index.
 func newBase(c Config, m Meta, x *captureIndex, stats api.Capture, domains *source.Domains) *Base {
 	m.ForkTime = m.ForkTime.UTC()
-	b := &Base{config: c, meta: m, index: x, stats: stats, domains: domains, objects: make(map[string]*git.Objects), cacheRoots: cacheRootsOf(x), fencedRoots: fencedRootsOf(x), caches: make(map[string]*Caches), closing: make(chan struct{})}
+	roots, fenced, nestedGit := cacheRootsOf(x)
+	b := &Base{config: c, meta: m, index: x, stats: stats, domains: domains, objects: make(map[string]*git.Objects), cacheRoots: roots, fencedRoots: fenced, gitRoots: nestedGit, caches: make(map[string]*Caches), closing: make(chan struct{})}
 	if m.Remote != nil {
 		b.remote = &remoteState{b: b, prefetched: map[string]bool{}}
 	}

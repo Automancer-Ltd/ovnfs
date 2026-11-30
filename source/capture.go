@@ -314,7 +314,7 @@ func (w *walker) dir(ctx context.Context, rel string) (bool, error) {
 		if name == ".git" {
 			// The git adapter owns .git: the root's and an absorbed submodule's are
 			// replaced by private git directories; any other nested repository's
-			// stays as a local copy-on-write root.
+			// stays as a frozen local copy-on-write root.
 			if (rel != "" || !w.domains.RootIsRepo()) && w.domains.Module(rel) == "" {
 				if info, err := e.Info(); err == nil {
 					info = hostfile.Linked(info, w.o.Root, p)

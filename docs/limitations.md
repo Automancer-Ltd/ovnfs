@@ -16,8 +16,8 @@
 - A folder on another volume than the state gets its cache directories (and,
   in default `local: virtual`, `local` directories) empty in checkouts;
   standalone virtual `local` files (such as `.env`) still work across volumes.
-  With opt-in `local: frozen`, local paths are byte-copied rather than
-  reflinked across volumes.
+  Nested Git directories and `local: frozen` paths are byte-copied rather
+  than reflinked across volumes.
 - Over NFS (macOS), a checkout process reading a file inside a `local`
   directory gets `ESTALE` when the host replaces or deletes that file; edits
   in place and standalone `local` files such as `.env` are not affected.

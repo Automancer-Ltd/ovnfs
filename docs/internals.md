@@ -332,9 +332,9 @@ deletes those files in the background when it starts.
 
 A cache snapshot (`base.Caches`) mediates a checkout's cache and local roots:
 cache roots are always fenced so a host build rewriting `target/` cannot hand
-a checkout output newer than its sources, while local roots are virtual by
-default and copied only with `local: frozen`. One is taken when a
-checkout opens and the base has none, or the folder watcher reported a change
+a checkout output newer than its sources. Ordinary local roots are virtual by
+default, while nested repositories' `.git` roots are copied in both modes.
+A snapshot is taken when a checkout opens and the base has none, or the folder watcher reported a change
 at, below or above an affected root since the newest began; checkouts opened
 meanwhile share the newest, and a checkout records its snapshot's id in
 `state.json` (`caches`). A snapshot no checkout uses is moved to the trash by
@@ -346,8 +346,8 @@ is held: lookups and opens at or below a local root forward directly to the
 folder (`base/fence.go: live` / `liveDir`) until the checkout writes its own
 copy into its upper. Standalone local files keep their `Capture` node identity
 (valid across volumes); entries inside local directories use folder inodes.
-A base with no cache roots writes no snapshot directory at all in virtual mode,
-and local-root edits do not mark the base's newest snapshot stale.
+A base with no cache or nested Git roots writes no snapshot directory in
+virtual mode. Edits to ordinary virtual local roots don't mark it stale.
 
 With opt-in `local: frozen` (prefix `c_`), local roots are copied below
 the base's `caches/<id>/tree/` in the background: with `clonefile(2)` on APFS,

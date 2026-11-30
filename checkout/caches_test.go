@@ -301,6 +301,56 @@ func TestLocalVirtualDefaultAndFrozenOptIn(t *testing.T) {
 	checkViews()
 }
 
+func TestNestedRepositoryGitStateStaysIsolated(t *testing.T) {
+	isolateGit(t)
+	dir := folder(t, map[string]string{
+		".gitignore":        "nested/\n",
+		".env":              "SECRET=1",
+		"nested/source.txt": "original\n",
+	})
+	gitRun(t, dir, "init", "-q", "-b", "main")
+	gitRun(t, dir, "add", ".gitignore")
+	gitRun(t, dir, "commit", "-qm", "outer")
+	nested := filepath.Join(dir, "nested")
+	gitRun(t, nested, "init", "-q", "-b", "main")
+	gitRun(t, nested, "add", "source.txt")
+	gitRun(t, nested, "commit", "-qm", "initial")
+	head := gitRun(t, nested, "rev-parse", "HEAD") + "\n"
+	index, err := os.ReadFile(filepath.Join(nested, ".git", "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFixture(t)
+	f.newCheckout(dir, "c", "source /nested")
+	write(t, filepath.Join(nested, "source.txt"), "edited on host\n")
+	gitRun(t, nested, "commit", "-qam", "host change")
+	write(t, filepath.Join(dir, ".env"), "SECRET=2")
+
+	check := func() {
+		t.Helper()
+		for p, want := range map[string]string{
+			"nested/.git/HEAD":            "ref: refs/heads/main\n",
+			"nested/.git/refs/heads/main": head,
+			"nested/source.txt":           "original\n",
+			".env":                        "SECRET=2",
+		} {
+			if got := f.read("c", p); got != want {
+				t.Errorf("%s = %q, want %q", p, got, want)
+			}
+		}
+		if got := f.read("c", "nested/.git/index"); got != string(index) {
+			t.Error("nested Git index differs from the one captured at open")
+		}
+	}
+	check()
+	if err := f.reg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	check()
+}
+
 // TestCacheRootsOfPreparedCheckouts gives a checkout taken from a folder's
 // prepared pool the folder's cache roots as of its create, not as of its
 // preparation.

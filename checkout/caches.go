@@ -9,9 +9,9 @@ import (
 )
 
 // A checkout of a local base reads the folder's cache and local roots as its
-// cache snapshot (base.Caches) fixes them, never as the folder has them now:
-// local roots forward directly to the folder by default, or are copied at
-// checkout open when FrozenLocal is set; cache roots use a time fence.
+// cache snapshot (base.Caches) serves them: ordinary local roots forward to
+// the folder unless FrozenLocal is set, nested Git roots are always copied,
+// and cache roots use a time fence.
 // A checkout uses the base's newest snapshot, and takes a new one when there is
 // none or the folder changed at those roots since the newest began, as far
 // as the folder watcher reported; without the watcher covering the folder
