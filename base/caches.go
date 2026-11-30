@@ -178,7 +178,8 @@ func (b *Base) takeCaches(c *Caches) *Caches {
 // Windows one, not past the second of HFS+.
 const tickWait = 20 * time.Millisecond
 
-// stamp sets the snapshot's fence and records it in fenceFile. The fence is
+// stamp sets the snapshot's fence and records it in fenceFile, in place of any
+// earlier fence and the record (heldFile) kept under it. The fence is
 // read off the state volume's own clock, the change time it gives a file
 // made now, since that clock stamps the folder's entries and may tick behind
 // the daemon's. It is the first tick after the one stamp was called in: a
@@ -188,6 +189,11 @@ const tickWait = 20 * time.Millisecond
 // tick stays hidden.
 func (c *Caches) stamp() (int64, error) {
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
+		return 0, err
+	}
+	// A record kept under an earlier fence of the snapshot sums the files as
+	// that fence showed them: it goes before the new fence is recorded.
+	if err := os.Remove(filepath.Join(c.dir, heldFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return 0, err
 	}
 	name := filepath.Join(c.dir, fenceFile)

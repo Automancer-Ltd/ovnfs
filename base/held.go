@@ -201,13 +201,24 @@ func (c *Caches) held(p, host string, info os.FileInfo, file *os.File) bool {
 
 // hold records the file at host, view path p, which info describes and the
 // fence shows: with the sum of its bytes as they are now, before the fence.
-func (c *Caches) hold(p, host string, info os.FileInfo) {
+// The sum is from's, an earlier snapshot's record, where from's fence still
+// shows the file and from recorded it as the same entry: the file has not
+// changed since from's walk summed it, which began past from's fence.
+// Relinked or rewritten since, it is summed again.
+func (c *Caches) hold(p, host string, info os.FileInfo, from *Caches) {
 	e, ok := heldEntryOf(info)
 	if !ok {
 		return
 	}
 	if old, there := c.heldFiles.get(p); there && old.same(e) && old.sum != [sumSize]byte{} {
 		return
+	}
+	if from != nil {
+		if old, there := from.heldFiles.get(p); there && old.same(e) && from.fence.shows(host, info) {
+			e.sum = old.sum
+			c.heldFiles.put(p, e)
+			return
+		}
 	}
 	file, err := hostfile.Open(host)
 	if err != nil {
@@ -251,6 +262,7 @@ func (c *Caches) walk(b *Base) {
 		return
 	}
 	defer func() { <-walkSlots }()
+	from := b.walkedBefore(c)
 	runtime.LockOSThread()
 	lowprio.Thread()
 	prefix := ""
@@ -264,7 +276,7 @@ func (c *Caches) walk(b *Base) {
 		if info, ok := b.folderRoot(root); !ok || !info.IsDir() {
 			continue
 		}
-		if c.walkDir(b, root) {
+		if c.walkDir(b, root, from) {
 			return
 		}
 		prefix = root
@@ -285,10 +297,29 @@ func (c *Caches) stopping(b *Base) bool {
 	}
 }
 
-// walkDir records the files of directory p, at or below a cache root, reporting
-// whether the walk is to end early. It looks before each file: one file is the
-// most a walk reads once it is to end.
-func (c *Caches) walkDir(b *Base, p string) bool {
+// walkedBefore returns the newest snapshot b serves that was fenced before c
+// and whose walk ended, so that c's walk need not read again what has not
+// changed since (see [Caches.hold]); nil for none.
+func (b *Base) walkedBefore(c *Caches) *Caches {
+	var from *Caches
+	for _, o := range b.served() {
+		if o.fence.at == 0 || o.fence.at >= c.fence.at || from != nil && o.fence.at <= from.fence.at {
+			continue
+		}
+		select {
+		case <-o.walked:
+			from = o
+		default:
+		}
+	}
+	return from
+}
+
+// walkDir records the files of directory p, at or below a cache root, reusing
+// from's sums (see [Caches.hold]), and reports whether the walk is to end
+// early. It looks before each file: one file is the most a walk reads once it
+// is to end.
+func (c *Caches) walkDir(b *Base, p string, from *Caches) bool {
 	if c.stopping(b) {
 		return true
 	}
@@ -302,7 +333,7 @@ func (c *Caches) walkDir(b *Base, p string) bool {
 			continue
 		}
 		if info.IsDir() {
-			if c.walkDir(b, p+"/"+info.Name()) {
+			if c.walkDir(b, p+"/"+info.Name(), from) {
 				return true
 			}
 			continue
@@ -311,7 +342,7 @@ func (c *Caches) walkDir(b *Base, p string) bool {
 			return true
 		}
 		if c.fence.shows("", info) {
-			c.hold(p+"/"+info.Name(), b.lower(p)+"/"+info.Name(), info)
+			c.hold(p+"/"+info.Name(), b.lower(p)+"/"+info.Name(), info, from)
 		}
 	}
 	return false

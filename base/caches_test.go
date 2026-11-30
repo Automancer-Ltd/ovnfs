@@ -1,6 +1,7 @@
 package base
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -334,6 +335,95 @@ func TestFencedFileReadsOnAcrossARelink(t *testing.T) {
 	}
 	if got = append(got, rest...); string(got) != "0123456789" {
 		t.Errorf("read in order across a link change = %q, want 0123456789", got)
+	}
+}
+
+// TestWalkReusesUnchangedSums takes a second snapshot's sums from the first's
+// record for files unchanged since the first's fence, without reading them
+// again: the first record's sums are swapped for a mark only a reuse copies.
+// A file relinked since crosses the first fence and is summed again, as is one
+// the first record does not hold the same entry of.
+func TestWalkReusesUnchangedSums(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a Windows stat carries no link count")
+	}
+	repo, dir := repository(t)
+	pkg := filepath.Join(dir, "node_modules", "pkg")
+	for _, name := range []string{"same.js", "linked.js", "touched.js"} {
+		writeTestFile(t, filepath.Join(pkg, name), "v1")
+	}
+	links := filepath.Join(dir, "links")
+	writeTestFile(t, filepath.Join(links, ".keep"), "")
+	b, _ := createTestBase(t, repo, nil)
+	first := b.TakeCaches("c1")
+	<-first.walked
+	mark := [sumSize]byte{1, 2, 3}
+	for _, name := range []string{"same.js", "linked.js", "touched.js"} {
+		p := "node_modules/pkg/" + name
+		e, ok := first.heldFiles.get(p)
+		if !ok {
+			t.Fatalf("first snapshot holds no %s", p)
+		}
+		e.sum = mark
+		if name == "touched.js" {
+			e.mtime++
+		}
+		first.heldFiles.put(p, e)
+	}
+	if err := os.Link(filepath.Join(pkg, "linked.js"), filepath.Join(links, "linked.js")); err != nil {
+		t.Fatal(err)
+	}
+	second := b.TakeCaches("c2")
+	<-second.walked
+	var summed [sumSize]byte
+	whole := sha256.Sum256([]byte("v1"))
+	copy(summed[:], whole[:])
+	for name, want := range map[string][sumSize]byte{"same.js": mark, "linked.js": summed, "touched.js": summed} {
+		if e, ok := second.heldFiles.get("node_modules/pkg/" + name); !ok || e.sum != want {
+			t.Errorf("second snapshot's sum of %s = %x, %v; want %x", name, e.sum, ok, want)
+		}
+	}
+}
+
+// TestRetakeDropsTheEarlierRecord takes a snapshot again under a new fence
+// without the record its earlier walk kept: that record sums the files as the
+// earlier fence showed them, so neither the snapshot nor a later walk reusing
+// its sums may read it once the new fence is set.
+func TestRetakeDropsTheEarlierRecord(t *testing.T) {
+	repo, dir := repository(t)
+	writeTestFile(t, filepath.Join(dir, "node_modules", "pkg", "index.js"), "v1")
+	b, config := createTestBase(t, repo, nil)
+	id := VirtualCachesPrefix + "000000000001"
+	<-b.TakeCaches(id).walked
+	held := filepath.Join(config.StateDir, cachesDir, id, heldFile)
+	if _, err := os.Stat(held); err != nil {
+		t.Fatalf("walk kept no record: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Unfenced, the snapshot is taken again when it is next opened.
+	if err := os.Remove(filepath.Join(config.StateDir, cachesDir, id, fenceFile)); err != nil {
+		t.Fatal(err)
+	}
+	for range cap(walkSlots) {
+		walkSlots <- struct{}{}
+	}
+	defer func() {
+		for range cap(walkSlots) {
+			<-walkSlots
+		}
+	}()
+	reopened, err := Open(config, b.Meta())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if c := reopened.OpenCaches(id); c.fence.at == 0 {
+		t.Fatal("the unfenced snapshot was not taken again")
+	}
+	if _, err := os.Stat(held); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("record of the earlier fence after the snapshot was taken again: %v", err)
 	}
 }
 

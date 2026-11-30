@@ -445,12 +445,16 @@ files into a tree does, or a worktree's removal, a backup or a store prune.
 Such a file would leave every open checkout although its bytes are the ones
 the fence showed. So a snapshot keeps a record of the files it showed
 (`base/held.go`, file `held`): the inode, type, size, mtime and a sum of the
-bytes of each, taken once by a low-priority walk of the cache roots. A file
-past the fence stays in the view while it is still that entry with those
-bytes, and each read sums it again through the open descriptor or trusts the
-change time it last answered at. Anything else past the fence leaves as
-before, including a rewrite in place with the size and mtime restored, and a
-file whose bytes differ is forgotten.
+bytes of each, taken once by a low-priority walk of the cache roots. Two
+walks run at a time across bases, and a released snapshot's walk stops. A
+walk takes the sum of a file that has not changed since an earlier snapshot
+of the base, still the same entry with its change time before that
+snapshot's fence, from that snapshot's record instead of reading it again.
+A file past the fence stays in the view while it is still that entry with
+those bytes, and each read sums it again through the open descriptor or
+trusts the change time it last answered at. Anything else past the fence
+leaves as before, including a rewrite in place with the size and mtime
+restored, and a file whose bytes differ is forgotten.
 
 A handle on a file the host removes or replaces below a local directory is
 stale (`ESTALE`), even for a process still reading it. NFSv3 has no open, so
