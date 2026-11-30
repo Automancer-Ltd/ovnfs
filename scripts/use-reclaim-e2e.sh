@@ -17,6 +17,8 @@
 #     settle time passes
 #   7 the folder, the shared package copy and other checkouts are byte for
 #     byte unchanged after a reclaim
+#   8 50 stats of absent names under a subfolder (negative dentries that hold
+#     their parents) settle to quiescent, and the checkout stays quiescent
 set -uo pipefail
 BIN=${1:?binary}
 ROOT=${2:?scratch directory}
@@ -67,10 +69,10 @@ cleanup() {
 trap cleanup EXIT
 
 rm -rf "$ROOT/src" "$OVNFS_STATE" "$OVNFS_MOUNT"
-mkdir -p "$ROOT/src/packages/app"
+mkdir -p "$ROOT/src/packages/app" "$ROOT/src/sub/deep"
 (
   cd "$ROOT/src" && git init -q && printf 'node_modules/\n' >.gitignore &&
-    printf '{"name":"e2e"}\n' >package.json && printf 'hi\n' >packages/app/index.js &&
+    printf '{"name":"e2e"}\n' >package.json && printf 'hi\n' >packages/app/index.js && printf 'x\n' >sub/deep/file &&
     git add -A && git -c user.email=e2e@example.com -c user.name=e2e commit -qm init
 )
 build_tree "$ROOT/src/node_modules" 200 # the folder's own packages: the shared copy
@@ -100,6 +102,22 @@ if [[ $st == active && $lk -gt 0 && $oh -eq 0 ]] && wait_state e2e-a quiescent 3
   pass "2 working directory keeps it active ($lk lookups, $oh handles over $((SETTLE * 3))s), quiescent after exit"
 else
   fail "2 working directory read $u"
+fi
+
+# 8
+for i in $(seq 1 50); do stat "$A/sub/missing-$i" >/dev/null 2>&1; done
+u=$(ov ls e2e-a --json | python3 -c "import json,sys; c=json.load(sys.stdin)['checkouts'][0]; print(c['state'], c['lookups'])")
+read -r st lk <<<"$u"
+if [[ $st == active && $lk -gt 0 ]] && wait_state e2e-a quiescent 30; then
+  q=$(field e2e-a lookups)
+  sleep $((SETTLE * 2))
+  if [[ $(field e2e-a state) == quiescent && $(field e2e-a lookups) == 0 ]]; then
+    pass "8 50 absent names held $lk lookups, quiescent after the prune (lookups $q then 0)"
+  else
+    fail "8 something re-pinned the checkout after the prune: $(ov ls e2e-a --json)"
+  fi
+else
+  fail "8 50 absent names read $u, want active then quiescent"
 fi
 
 # 3: the checkout's own packages go in node_modules/own; the folder's show through around them
