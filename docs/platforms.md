@@ -160,13 +160,25 @@ The 5 s deadline for ovnfs's mount commands does not bound `stat`, `read`
 or `write` from a checkout. One stalled daemon can block clients of every
 checkout on its mount.
 
+On macOS a daemon that exits leaving its NFS mount in place, as after
+`kill -9` or a crash, comes back by itself: a guardian process each daemon
+starts once it has mounted waits a few seconds for another daemon (`restart`
+starts one), then starts one with the same state and mount and logs
+`ovnfs pid N exited leaving MOUNT mounted` to `serve.log`. The new daemon
+reattaches the mount, waiting requests complete, and with nothing to serve it
+later unmounts after `--idle-exit`. `stop`, `restart` and an idle exit start
+nothing. A daemon on one state directory is restarted at most once every five
+minutes; one that dies again sooner stays down, as the log says, and so does a
+daemon whose guardian was killed with it.
+
 Recover from a shell whose working directory is **outside** the mount:
 
 1. If the daemon was paused, resume that specific process after verifying its
    PID and state directory. If it is busy, let it drain. Restoring the server
    gives pending requests a chance to finish without replacing the mount.
-2. If it exited, try `ovnfs --state "$state" --mount "$mount" start` with
-   the original absolute paths. Do not delete the state directory.
+2. If it exited and no daemon replaced it, try
+   `ovnfs --state "$state" --mount "$mount" start` with the original absolute
+   paths. Do not delete the state directory.
 3. If startup cannot recover the mount and no daemon for that state is
    running, stop clients of those checkouts. Verify the mount point in
    `mount` output before using `umount -f "$mount"` as a last resort, then

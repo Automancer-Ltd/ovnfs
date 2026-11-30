@@ -145,6 +145,7 @@ type verbs struct {
 	TuneWork    tuneWorkCmd               `cmd:"" name:"tune-work" hidden:"" help:"internal tuning I/O and metadata worker"`
 	TuneCargo   tuneCargoCmd              `cmd:"" name:"tune-cargo" hidden:"" help:"internal tuning Cargo worker"`
 	TuneUnmount tuneUnmountCmd            `cmd:"" name:"tune-unmount" hidden:"" help:"internal tuning mount cleanup"`
+	Guard       guardCmd                  `cmd:"" hidden:"" help:"internal restart of a daemon that exits leaving its mount"`
 	Config      configCmd                 `cmd:"" group:"ovnfs itself" help:"get and set .o2/ovnfs.yml settings by key, as git config does"`
 	Version     versionCmd                `cmd:"" group:"ovnfs itself" help:"print the version and toolchain this binary was built from"`
 	Update      updateCmd                 `cmd:"" group:"ovnfs itself" help:"replace this binary with the latest ovnfs, by go install if it built it, else from the latest release"`

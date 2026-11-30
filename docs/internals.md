@@ -233,6 +233,15 @@ lock. A daemon with no checkouts and no admin connection for `--idle-exit`
 holds new hellos, unmounts as `stop` does and exits, answering held and later
 hellos `retired`; a busy mount keeps it serving. A client that meets a
 retiring daemon waits for its socket to close and auto-starts the next one.
+A macOS daemon that has mounted NFS spawns `ovnfs guard PID` in a session of
+its own, which waits for the daemon's exit with a kqueue `NOTE_EXIT` filter.
+If the mount is gone (`stop`, idle exit) it exits. Otherwise it waits three
+seconds for another daemon to listen on the admin socket, then for the start
+lock, which `restart` holds until its new daemon answers; with still no daemon
+it starts one as an auto-starting client does, logging the dead PID, and the
+new daemon reattaches the mount. It records the time in `STATE/guard-restart`
+and restarts no daemon there within five minutes of the last restart. It never
+unmounts. Tune trials pass `--no-guard`, since tune detaches their mounts itself.
 A starting daemon opens its admin socket before it loads its state, which
 takes minutes on a large state, and holds each hello until it has mounted: a
 client that arrives during the load waits for it, up to five minutes, rather

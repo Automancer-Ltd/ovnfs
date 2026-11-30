@@ -135,6 +135,9 @@ type serveCmd struct {
 	Local      string   `name:"local" help:"How local paths are served in new checkouts: virtual (default, read from the folder until written) or frozen (clone or copy at open)." default:"${local_default}" enum:"virtual,frozen"`
 
 	IdleExit time.Duration `name:"idle-exit" help:"Unmount and exit after this long with no checkouts and no admin connection; the next client starts another daemon. 0 never exits." default:"${idle_exit_default}"`
+	// Guard starts a guardian (startGuardian) for a macOS NFS mount; tune's
+	// trial daemons, whose mounts tune removes itself, run without one.
+	Guard bool `hidden:"" default:"true" negatable:"" help:"Restart the daemon if it exits leaving its macOS NFS mount."`
 }
 
 // eventHub fans persisted events out to connected admin subscribers.
@@ -337,6 +340,9 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 		defer l.Close() // removes the NFS socket, once: a keep-mount cut already has
 	}
 	log.Printf("mounted at %s", mount)
+	if cmd.Guard && proto == "nfs" && runtime.GOOS == "darwin" {
+		startGuardian(state, mount)
+	}
 	// Shutdown closes the socket first: stop waits for it to close, then for
 	// the process to exit, and the registry's final flush can be slow.
 	defer adminListener.Close()

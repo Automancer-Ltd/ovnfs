@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -167,16 +166,8 @@ func spawnDaemon(ctx context.Context, state, mount string, overrides []string) (
 	args := make([]string, 0, 5+len(overrides))
 	args = append(args, "serve", "-state", state, "-mount", mount)
 	args = append(args, overrides...)
-	cmd := exec.Command(exe, args...)
-	cmd.Dir = state // never retain a cwd inside a mount that restart may replace
-	// The detached daemon outlives this CLI. Do not let omp's bash session
-	// claim it as a leftover process when the session ends.
-	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
-		return strings.HasPrefix(entry, "OMP_BASH_SESSION=")
-	})
-	cmd.Stdin = nil // exec connects a nil Stdin to the null device
+	cmd := detachedCommand(exe, state, args...)
 	cmd.Stdout, cmd.Stderr = log, log
-	cmd.SysProcAttr = detachedProcess()
 	if err := cmd.Start(); err != nil {
 		return nil, 0, fmt.Errorf("starting ovnfs serve: %w", err)
 	}
