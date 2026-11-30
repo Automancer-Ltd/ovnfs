@@ -418,8 +418,10 @@ and cache roots are empty directories elsewhere. A reused inode number
 cannot name two entries: its new holder was made after the fence, which
 hides it (a directory, where the filesystem records birth times). `Locate`
 maps an identity back to its path with `fsgetpath(2)` on
-macOS. On Linux and Windows a snapshot remembers paths in a bounded table
-of 32,768 slots and rechecks a path before returning it. On NTFS a local
+macOS. On Linux and Windows a snapshot remembers the path of every identity
+it handed out, for its life, and rechecks a path before returning it: a
+kernel holding an id resolves it without the name, as a lookup relative to an
+open directory does, so an id forgotten earlier would be stale. On NTFS a local
 or cache entry's State identity uses the record number without the file
 reference's sequence bits. On other Windows filesystems it requires the full
 file index to fit. WinFsp uses the identity to resolve open directories.

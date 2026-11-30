@@ -2,69 +2,65 @@
 
 package base
 
-import "sync/atomic"
+import "sync"
 
-// memoBits sets how many identities a memo remembers, 1<<memoBits: a quarter
-// of a megabyte of slots once used, and the paths behind them.
-const memoBits = 15
-
-// memo remembers the view paths of State identities a snapshot handed out,
-// by inode. It is direct-mapped: each inode has one slot, a newer one there
-// replaces an older one, and readers take no lock.
+// memo remembers the view paths of the State identities a snapshot handed
+// out, by inode, for the snapshot's life: at most every entry it shows, with
+// each name. A frontend names an entry by its id alone for as long as its
+// kernel holds it, and an id a snapshot forgot is stale for good where the
+// kernel resolves only that id, as in a lookup relative to an open directory
+// (#115).
 type memo struct {
-	slots atomic.Pointer[[1 << memoBits]atomic.Pointer[located]]
+	mu    sync.RWMutex
+	names map[uint64]*located
 }
 
-// located is one observed name of ino. Different names of one inode are
-// hard links; keep all of them until another inode takes the slot.
+// located is one observed name of an inode, with the names observed before
+// it. Different names of one inode are hard links. Never changed once
+// remembered, so a chain is walked without the lock.
 type located struct {
-	ino  uint64
 	path string
 	next *located
 }
 
-// slot returns where ino's entry goes; nil while nothing was ever put,
-// unless make is set. Inodes of one directory are often consecutive, so a
-// multiplicative hash spreads them.
-func (m *memo) slot(ino uint64, make bool) *atomic.Pointer[located] {
-	slots := m.slots.Load()
-	if slots == nil {
-		if !make {
-			return nil
+// has reports whether the chain from e holds name p.
+func (e *located) has(p string) bool {
+	for ; e != nil; e = e.next {
+		if e.path == p {
+			return true
 		}
-		m.slots.CompareAndSwap(nil, new([1 << memoBits]atomic.Pointer[located]))
-		slots = m.slots.Load()
 	}
-	return &slots[(ino*0x9e3779b97f4a7c15)>>(64-memoBits)]
+	return false
 }
 
 // put remembers that the entry with inode ino is at view path p.
 func (m *memo) put(ino uint64, p string) {
-	slot := m.slot(ino, true)
-	for {
-		old := slot.Load()
-		var next *located
-		if old != nil && old.ino == ino {
-			for e := old; e != nil; e = e.next {
-				if e.path == p {
-					return
-				}
-			}
-			next = old
-		}
-		if slot.CompareAndSwap(old, &located{ino: ino, path: p, next: next}) {
-			return
-		}
+	m.mu.RLock()
+	head := m.names[ino]
+	m.mu.RUnlock()
+	if head.has(p) {
+		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	head = m.names[ino]
+	if head.has(p) {
+		return
+	}
+	if m.names == nil {
+		m.names = make(map[uint64]*located)
+	}
+	m.names[ino] = &located{path: p, next: head}
 }
 
 // find tries each remembered name of ino until shown accepts one.
 func (m *memo) find(ino uint64, shown func(string) bool) (string, bool) {
-	if slot := m.slot(ino, false); slot != nil {
-		for e := slot.Load(); e != nil && e.ino == ino; e = e.next {
-			if shown(e.path) {
-				return e.path, true
-			}
+	m.mu.RLock()
+	e := m.names[ino]
+	m.mu.RUnlock()
+	for ; e != nil; e = e.next {
+		if shown(e.path) {
+			return e.path, true
 		}
 	}
 	return "", false

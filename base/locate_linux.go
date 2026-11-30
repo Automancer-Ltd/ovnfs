@@ -7,10 +7,8 @@ import (
 
 // locator finds the view path of a State identity, an inode of the state
 // volume. Linux maps no inode back to a path without privileges, so it is a
-// [memo] of the identities the snapshot handed out. A frontend that names
-// files by id (FUSE node ids, NFS handles) resolves through it; an identity
-// it no longer holds is stale to that frontend, whose kernel then looks the
-// name up again, which remembers it here.
+// [memo] of the identities the snapshot handed out, which a frontend that
+// names files by id (FUSE node ids, NFS handles) resolves through.
 type locator struct {
 	memo memo
 }
