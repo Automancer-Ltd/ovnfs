@@ -17,7 +17,8 @@
   in default `local: virtual`, `local` directories) empty in checkouts;
   standalone virtual `local` files (such as `.env`) still work across volumes.
   Nested Git directories and `local: frozen` paths are byte-copied rather
-  than reflinked across volumes.
+  than reflinked across volumes that cannot share blocks; btrfs subvolumes of
+  one filesystem still reflink.
 - Over NFS (macOS), a checkout process reading a file inside a `local`
   directory gets `ESTALE` when the host replaces or deletes that file; edits
   in place and standalone `local` files such as `.env` are not affected.

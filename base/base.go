@@ -10,9 +10,11 @@ package base
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/stencil-hq/ovnfs/api"
 	"github.com/stencil-hq/ovnfs/git"
+	"github.com/stencil-hq/ovnfs/internal/clone"
 	"github.com/stencil-hq/ovnfs/overlay"
 	"github.com/stencil-hq/ovnfs/rules"
 	"github.com/stencil-hq/ovnfs/source"
@@ -176,16 +179,58 @@ func Capture(ctx context.Context, c Config, o source.Options) (source.Result, []
 	}
 	var warnings []string
 	if lowerDev != stateDev {
-		warning := "source is on another volume than the state; stored blobs"
-		if c.FrozenLocal {
-			warning += " and local paths"
+		// A btrfs subvolume has its own device but clones within its filesystem.
+		warning := "source is on another volume than the state; "
+		if !clonesInto(o.Root, lowerDev, c.StateDir) {
+			warning += "stored blobs"
+			if c.FrozenLocal {
+				warning += " and local paths"
+			}
+			warning += " are byte copies instead of clones, and "
 		}
-		warning += " are byte copies instead of clones, and cache directories start empty in checkouts"
+		warning += "cache directories start empty in checkouts"
 		warnings = append(warnings, warning)
 	}
 	o.Store, o.State = c.Store, c.StateDir
 	res, err := source.Capture(ctx, o)
 	return res, append(warnings, res.Warnings...), err
+}
+
+// clonesInto reports whether a clone from the folder at root into dir
+// succeeds, probing with the first readable non-empty regular file under root
+// on its volume (see volumeID): an empty file clones even where blocks cannot
+// be shared. It writes only the clone into dir, and removes it. False also
+// when root holds no such file.
+func clonesInto(root string, volume uint64, dir string) bool {
+	cloned := false
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if info, err := d.Info(); err != nil || !onVolume(info, volume) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		in, err := os.Open(p)
+		if err != nil {
+			return nil
+		}
+		defer in.Close()
+		if info, err := in.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() == 0 || !onVolume(info, volume) {
+			return nil
+		}
+		probe := filepath.Join(dir, ".clone-"+rand.Text())
+		if clone.Reflink(in, probe, 0o600) == nil {
+			cloned = os.Remove(probe) == nil
+		}
+		return filepath.SkipAll
+	})
+	return cloned
 }
 
 // CreateCaptured persists a prepared capture; an empty reuseKey prevents later reuse.
