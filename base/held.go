@@ -229,13 +229,25 @@ func (c *Caches) hold(p, host string, info os.FileInfo) {
 	c.heldFiles.put(p, e)
 }
 
+// Walks of the cache roots share two slots across all bases, so a burst of
+// snapshots reads the folder twice at a time at most.
+var walkSlots = make(chan struct{}, 2)
+
 // walk records the files below the folder's cache roots that the fence shows,
 // so that a later link change hides none the view has not looked up yet. It
-// runs at the lowest priority the OS offers: it reads every byte below the
-// cache roots. The walk ends by keeping its record with the snapshot; it ends
-// early, unkept, when the registry stops takes.
+// runs at the lowest priority the OS offers, once a walk slot is free: it
+// reads every byte below the cache roots. The walk ends by keeping its record
+// with the snapshot; it ends early, unkept, when the registry stops takes.
 func (c *Caches) walk(b *Base) {
 	defer close(c.walked)
+	select {
+	case walkSlots <- struct{}{}:
+	case <-b.closing:
+		return
+	case <-b.config.StopTakes:
+		return
+	}
+	defer func() { <-walkSlots }()
 	runtime.LockOSThread()
 	lowprio.Thread()
 	prefix := ""

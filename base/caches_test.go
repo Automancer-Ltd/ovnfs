@@ -436,6 +436,62 @@ func TestLocalDirectoryTakeQueue(t *testing.T) {
 	}
 }
 
+// TestCacheWalkQueue reads the cache roots for no more snapshots at once than
+// there are walk slots, however many are taken together: a queued walk waits,
+// and starts once a slot is free. A base's close releases its queued walks.
+func TestCacheWalkQueue(t *testing.T) {
+	repo, dir := repository(t)
+	writeTestFile(t, filepath.Join(dir, "node_modules", "pkg", "index.js"), "v1")
+	b, _ := createTestBase(t, repo, nil)
+	closed, _ := createTestBase(t, repo, nil)
+	for range cap(walkSlots) {
+		walkSlots <- struct{}{}
+	}
+	release := sync.OnceFunc(func() {
+		for range cap(walkSlots) {
+			<-walkSlots
+		}
+	})
+	defer release()
+
+	var taken []*Caches
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for i := range 3 {
+		wg.Go(func() {
+			c := b.TakeCaches(fmt.Sprintf("c%d", i))
+			mu.Lock()
+			taken = append(taken, c)
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	queued := closed.TakeCaches("q")
+	time.Sleep(50 * time.Millisecond)
+	for _, c := range taken {
+		select {
+		case <-c.walked:
+			t.Fatalf("snapshot %s walked while every walk slot was busy", c.id)
+		default:
+		}
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-queued.walked
+	release()
+	for _, c := range taken {
+		select {
+		case <-c.walked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("snapshot %s never walked once the slots were free", c.id)
+		}
+		if _, ok := c.heldFiles.get("node_modules/pkg/index.js"); !ok {
+			t.Errorf("snapshot %s holds no record of a file its fence showed", c.id)
+		}
+	}
+}
+
 // TestCacheSnapshotsReopenAndRemove keeps a complete snapshot with its fence
 // across a restart, takes an incomplete one again with a new fence, serves
 // nothing of a local root once its base is closed and releases snapshots for
