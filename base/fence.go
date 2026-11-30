@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -293,7 +294,8 @@ func (v bottom) openFenced(p string, e entry) (overlay.Content, error) {
 	// A read past the fence is whole only as the record has the open file.
 	if old, there := v.c.heldFiles.get(p); there && old.same(heldEntryOfOrZero(opened)) {
 		f.held = &heldState{entry: old, sum: old.sum}
-		f.held.answered, _ = fsys.FileChangeTime(file)
+		at, _ := fsys.FileChangeTime(file)
+		f.held.answered.Store(at)
 	}
 	return f, nil
 }
@@ -314,11 +316,12 @@ type fencedFile struct {
 }
 
 // heldState is what the record holds for an open file: its entry and sum, and
-// the change time its reads answered at last.
+// the change time its reads answered at last, which concurrent reads of one
+// handle share.
 type heldState struct {
 	entry    heldEntry
 	sum      [sumSize]byte
-	answered int64
+	answered atomic.Int64
 }
 
 // Read reads at the file's offset; see [fencedFile.intact].
@@ -363,13 +366,13 @@ func (f *fencedFile) intact() error {
 	if f.held == nil {
 		return &fs.PathError{Op: "read", Path: f.path, Err: syscall.ESTALE}
 	}
-	if changed == f.held.answered {
+	if changed == f.held.answered.Load() {
 		return nil
 	}
 	if sum, err := sumOf(f.file, f.held.entry); err != nil || sum != f.held.sum {
 		return &fs.PathError{Op: "read", Path: f.path, Err: syscall.ESTALE}
 	}
-	f.held.answered = changed
+	f.held.answered.Store(changed)
 	return nil
 }
 
