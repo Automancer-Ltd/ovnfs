@@ -57,10 +57,15 @@ AppleDouble `._name` file beside it, and the kernel tags every file and
 directory a process creates with `com.apple.provenance`: each new entry costs
 a second file, with its own CREATE, WRITE, SETATTR and GETATTR calls. The
 export never lists `._` files, and unless [`nfs_xattrs: true`](configuration.md#where-the-daemon-lives)
-keeps them, the server answers the calls on them without storing anything: a
-lookup finds none, a create hands out a handle that keeps only the size
-written, and removing or renaming one changes nothing. Attributes set in a
-checkout last only while the client caches them. Four concurrent `bun
+keeps them, the server keeps the most recent 65,536 to 131,072 of them in
+memory and never on disk: a lookup finds one by the name it was created or
+renamed under while its file is the same, and reads return what the client
+wrote. Attributes set in a checkout last until the daemon restarts or that
+many newer files replace them. `copyfile` (Rust's `std::fs::copy`, uv, `cp`)
+needs that: it lists the destination's attributes and then removes each, and
+the client looks the `._` file up and reads it again whenever another file
+created in the directory meanwhile dropped its cached names; a server that
+kept only sizes failed such copies with `ENOATTR`. Four concurrent `bun
 install`s of a 13,000-file lockfile took 18 s instead of 27 s and a third less
 daemon CPU than with the files kept; a single install, bound by the client's
 round trips, was no faster, since the client makes the same calls. Refusing

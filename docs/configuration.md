@@ -71,9 +71,10 @@ policy with `restart` can force a remount. See [what happens during a
 stall](platforms.md#when-the-nfs-daemon-stops-answering).
 
 On macOS, the NFS client keeps extended attributes in a `._` file beside every
-file and directory created in a checkout, and the daemon stores none of them:
-attributes set in a checkout (`xattr -w`, Finder tags, quarantine) last only
-while the client caches them, and creating files costs the daemon less.
+file and directory created in a checkout, and the daemon keeps the recent ones
+in memory, never on disk: attributes set in a checkout (`xattr -w`, Finder
+tags, quarantine) last until the daemon restarts or 65,536 to 131,072 newer
+files replace them, and creating files costs the daemon less.
 `serve --nfs-xattrs` (`OVNFS_NFS_XATTRS=1`, user key `nfs_xattrs: true`)
 keeps them; see [AppleDouble files](platforms.md#nfs).
 
