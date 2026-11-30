@@ -697,13 +697,14 @@ func attach(proto string, addr net.Addr, mount, user, password string, settings 
 		return fmt.Errorf("mount directory: %w", err)
 	}
 	err := mountServer(proto, addr, mount, user, password, settings)
+	moved := ""
 	if err != nil && runtime.GOOS == "darwin" && proto == "nfs" && strandedMountPoint(mount, err) {
-		moved := mount + ".busy-" + time.Now().UTC().Format("20060102T150405Z")
+		moved = mount + busySuffix + time.Now().UTC().Format(busyStamp)
 		if rerr := os.Rename(mount, moved); rerr != nil {
 			log.Printf("move busy mount point %s: %v", mount, rerr)
 			return fmt.Errorf("mount: %w", err)
 		}
-		if err := makeMountPoint(mount); err != nil {
+		if err := recreateMountPoint(mount, moved); err != nil {
 			return fmt.Errorf("mount directory: %w", err)
 		}
 		if err = mountServer(proto, addr, mount, user, password, settings); err == nil {
@@ -713,13 +714,73 @@ func attach(proto string, addr net.Addr, mount, user, password string, settings 
 	if err != nil {
 		return fmt.Errorf("mount: %w", err)
 	}
+	if runtime.GOOS == "darwin" && proto == "nfs" {
+		removeBusyMountPoints(mount, moved)
+	}
 	return nil
+}
+
+// busySuffix and busyStamp name the directory attach moves a stranded mount
+// point to: <mount>.busy-<UTC time>.
+const (
+	busySuffix = ".busy-"
+	busyStamp  = "20060102T150405Z"
+)
+
+// recreateMountPoint creates mount afresh with the permission bits of the
+// stranded mount point attach moved to moved, so a private mount point stays
+// private.
+func recreateMountPoint(mount, moved string) error {
+	fi, err := os.Lstat(moved)
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(mount, fi.Mode().Perm()); err != nil {
+		return err
+	}
+	// Mkdir applies the umask; the moved directory's bits already did.
+	return os.Chmod(mount, fi.Mode().Perm())
+}
+
+// removeBusyMountPoints deletes the empty <mount>.busy-<time> directories
+// earlier attaches moved aside once the hung unmount holding them is gone,
+// as after a reboot. It lists the parent without stat calls on the entries,
+// skips any entry that is a mount, and only rmdirs: a directory still held
+// or no longer empty stays for a later attach. It skips held, the directory
+// this attach just moved aside.
+func removeBusyMountPoints(mount, held string) {
+	parent, base := filepath.Split(mount)
+	entries, err := os.ReadDir(filepath.Clean(parent))
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		stamp, ok := strings.CutPrefix(e.Name(), base+busySuffix)
+		if !ok || !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if _, err := time.Parse(busyStamp, stamp); err != nil {
+			continue
+		}
+		dir := filepath.Join(parent, e.Name())
+		if dir == held || mounted(dir) {
+			continue
+		}
+		if err := os.Remove(dir); err != nil {
+			if !errors.Is(err, syscall.EBUSY) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("remove busy mount point %s: %v", dir, err)
+			}
+			continue
+		}
+		log.Printf("removed mount point %s moved aside earlier", dir)
+	}
 }
 
 // strandedMountPoint reports an empty directory that the mount command found
 // busy (exit status 16) although no mount covers it: a forced unmount hung in
-// the kernel still holds it. The caller moves it aside and leaves it there,
-// because the hung unmount can hold it until a reboot.
+// the kernel still holds it. The caller moves it aside, because the hung
+// unmount can hold it until a reboot; a later successful attach removes it
+// once it is free (removeBusyMountPoints).
 func strandedMountPoint(mount string, err error) bool {
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 16 || mounted(mount) {

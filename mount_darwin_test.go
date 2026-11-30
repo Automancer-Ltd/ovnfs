@@ -97,3 +97,63 @@ func TestAttachKeepsBusyMountPoint(t *testing.T) {
 		})
 	}
 }
+
+// TestAttachKeepsMountPointMode recreates a moved mount point with its mode.
+func TestAttachKeepsMountPointMode(t *testing.T) {
+	fakeMountNFS(t, "16", "0")
+	mount := filepath.Join(t.TempDir(), "mnt")
+	if err := os.Mkdir(mount, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := attach("nfs", testNFSAddr, mount, "", "", mountSettings{}); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	fi, err := os.Stat(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("new mount point mode %v, want 0700", fi.Mode().Perm())
+	}
+}
+
+// TestAttachRemovesFreeBusyMountPoints deletes empty moved-aside mount points
+// after a successful attach and keeps everything else.
+func TestAttachRemovesFreeBusyMountPoints(t *testing.T) {
+	fakeMountNFS(t, "0", "0")
+	parent := t.TempDir()
+	mount := filepath.Join(parent, "mnt")
+	if err := os.Mkdir(mount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := mount + ".busy-20260101T000000Z"
+	full := mount + ".busy-20260102T000000Z"
+	other := mount + ".busy-later"
+	link := mount + ".busy-20260103T000000Z"
+	for _, d := range []string{stale, full, other} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(full, "a.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "empty")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := attach("nfs", testNFSAddr, mount, "", "", mountSettings{}); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale busy mount point kept: %v", err)
+	}
+	for _, p := range []string{full, other, link, target} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+	}
+}
