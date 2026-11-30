@@ -27,13 +27,14 @@ func mountRoots(mount string) []string {
 // mountSpellings are the names a working directory inside the mount can give
 // it: the drive as reported, the drive root and SMB share of mountRoots, and
 // WinFsp's network volume \\ovnfs\<letter>, which the VolumePrefix option in
-// winfsp's Mount sets.
+// winfsp's Mount sets. A mount that is no drive's root has only its own name:
+// the root of the drive it sits on holds everything else on that drive.
 func mountSpellings(mount string) []string {
-	s := append([]string{mount}, mountRoots(mount)...)
-	if v := filepath.VolumeName(mount); len(v) == 2 && v[1] == ':' {
-		s = append(s, `\\ovnfs\`+v[:1]+`\`)
+	v := filepath.VolumeName(mount)
+	if len(v) != 2 || v[1] != ':' || len(mount) > len(v)+1 {
+		return []string{mount}
 	}
-	return s
+	return append(append([]string{mount}, mountRoots(mount)...), `\\ovnfs\`+v[:1]+`\`)
 }
 
 // The network provider (mpr) and SSPI (sspicli) calls that map drives load on first use.
