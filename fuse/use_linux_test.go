@@ -271,6 +271,36 @@ func TestUseWorkingDirectory(t *testing.T) {
 	f.waitUse(t, "alpha", api.UseQuiescent)
 }
 
+// TestUseMissingNames: names the kernel looks up and finds absent get
+// negative dentries, which hold their parent directory. They must not keep
+// the checkout active for good: the daemon drops them once the checkout is
+// idle, so git's untracked scan and a stat of a missing path settle back to
+// quiescent.
+func TestUseMissingNames(t *testing.T) {
+	f, _ := newUseFixture(t, map[string]string{"sub/deep/file": "x"})
+	f.waitUse(t, "alpha", api.UseQuiescent)
+	sub := f.path("alpha/sub")
+	for i := range 50 {
+		if _, err := os.Stat(filepath.Join(sub, fmt.Sprintf("missing-%d", i))); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("stat missing-%d = %v, want no such file", i, err)
+		}
+	}
+	// The negative dentries hold sub, so the checkout reads active now.
+	u := f.use(t, "alpha")
+	if u.State != api.UseActive || u.Lookups == 0 {
+		t.Fatalf("after 50 missing names reads %+v, want active with a lookup held by their parent", u)
+	}
+	if r := f.reclaim(t, "alpha", u.Generation, false, "node_modules"); r.Result != api.ReclaimRefused {
+		t.Fatalf("reclaim with missing names held = %+v, want refused", r)
+	}
+	q := f.waitUse(t, "alpha", api.UseQuiescent)
+	if q.Lookups != 0 || q.OpenHandles != 0 || q.Inflight != 0 {
+		t.Fatalf("after the missing names settle reads %+v, want every count zero", q)
+	}
+	// The daemon never re-pins them: it prunes only after a change.
+	f.holdsFor(t, "alpha", api.UseQuiescent, 4*testSettle)
+}
+
 // TestUseUnknownAfterRestart: a new mount knows nothing of the references
 // made through the one before, so every checkout reads unknown until the
 // settle time passes, and reclaim refuses meanwhile.

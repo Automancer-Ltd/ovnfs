@@ -40,8 +40,9 @@ type exportFS struct {
 	next    uint64
 	handles map[uint64]any
 
-	views   viewHolds   // what the kernel holds in each checkout
-	noPrune atomic.Bool // the kernel has no FUSE_NOTIFY_PRUNE
+	views        viewHolds   // what the kernel holds in each checkout
+	noPrune      atomic.Bool // the kernel has no FUSE_NOTIFY_PRUNE
+	noInvalidate atomic.Bool // the kernel has no FUSE_NOTIFY_INVAL_ENTRY
 }
 
 // fileHandle is an open regular file and the node it was opened through.
@@ -348,14 +349,21 @@ func (x *exportFS) created(p string, mode uint32, caller *gofuse.Caller, out *go
 	return x.entry(p, out)
 }
 
-// Lookup resolves one name and returns its stable file id.
+// Lookup resolves one name and returns its stable file id. A name that is
+// absent gets a negative dentry in the kernel, which holds its parent; the
+// slot records it so an idle pass can ask the kernel to drop it (see
+// viewHolds).
 func (x *exportFS) Lookup(_ <-chan struct{}, in *gofuse.InHeader, name string, out *gofuse.EntryOut) gofuse.Status {
-	defer x.leave(x.enter(in.NodeId))
+	h := x.enter(in.NodeId)
+	defer x.leave(h)
 	p, st := x.child(in.NodeId, name)
 	if !st.Ok() {
 		return st
 	}
-	return x.entry(p, out)
+	if st = x.entry(p, out); st == gofuse.ENOENT && h != nil {
+		h.missed(in.NodeId, name)
+	}
+	return st
 }
 
 // GetAttr reports a node's attributes, falling back to an open file of the
