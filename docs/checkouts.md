@@ -406,6 +406,14 @@ directory or an open file, is never dropped, so it keeps the checkout
 `active`. On an older kernel nothing is dropped and checkouts stay `active`
 until memory pressure evicts their entries.
 
+A name the kernel looked up and found absent has no inode to prune, but its
+negative dentry holds the parent directory, so a parent the kernel cached a
+failed lookup under would never be forgotten. The daemon records those absent
+names and, on the same idle pass, asks the kernel to drop the entries
+(`FUSE_NOTIFY_INVAL_ENTRY`) before pruning. A view a `git status` untracked
+scan or a `stat` of a missing path has probed therefore still settles to
+`quiescent`; an absent name is cached only while its checkout is in use.
+
 A reading is a hint, not a lock: a process may open the checkout right after.
 `reclaim` is the daemon-owned way to act on one:
 
