@@ -180,7 +180,7 @@ func (c *Caches) held(p, host string, info os.FileInfo, file *os.File) bool {
 	if ctime == old.answered && ctime != 0 {
 		return true
 	}
-	if file == nil {
+	if file == nil && old.typ == 0 {
 		if file, err = hostfile.Open(host); err != nil {
 			return false
 		}
@@ -219,6 +219,11 @@ func (c *Caches) hold(p, host string, info os.FileInfo, from *Caches) {
 			c.heldFiles.put(p, e)
 			return
 		}
+	}
+	if e.typ != 0 {
+		// No bytes to sum: opening a FIFO would wait for a writer.
+		c.heldFiles.put(p, e)
+		return
 	}
 	file, err := hostfile.Open(host)
 	if err != nil {
