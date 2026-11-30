@@ -237,11 +237,14 @@ var walkSlots = make(chan struct{}, 2)
 // so that a later link change hides none the view has not looked up yet. It
 // runs at the lowest priority the OS offers, once a walk slot is free: it
 // reads every byte below the cache roots. The walk ends by keeping its record
-// with the snapshot; it ends early, unkept, when the registry stops takes.
+// with the snapshot; it ends early, unkept, once the snapshot is released or
+// the registry stops takes (see [Caches.stopping]).
 func (c *Caches) walk(b *Base) {
 	defer close(c.walked)
 	select {
 	case walkSlots <- struct{}{}:
+	case <-c.released:
+		return
 	case <-b.closing:
 		return
 	case <-b.config.StopTakes:
@@ -266,13 +269,27 @@ func (c *Caches) walk(b *Base) {
 		}
 		prefix = root
 	}
-	c.keep()
+	if !c.stopping(b) {
+		c.keep()
+	}
+}
+
+// stopping reports whether the snapshot's walk is to end early: the base no
+// longer serves the snapshot, or the base or the registry is closing.
+func (c *Caches) stopping(b *Base) bool {
+	select {
+	case <-c.released:
+		return true
+	default:
+		return b.stoppingTakes()
+	}
 }
 
 // walkDir records the files of directory p, at or below a cache root, reporting
-// whether the registry stopped takes.
+// whether the walk is to end early. It looks before each file: one file is the
+// most a walk reads once it is to end.
 func (c *Caches) walkDir(b *Base, p string) bool {
-	if b.stoppingTakes() {
+	if c.stopping(b) {
 		return true
 	}
 	entries, err := fsys.ReadDir(b.lower(p))
@@ -289,6 +306,9 @@ func (c *Caches) walkDir(b *Base, p string) bool {
 				return true
 			}
 			continue
+		}
+		if c.stopping(b) {
+			return true
 		}
 		if c.fence.shows("", info) {
 			c.hold(p+"/"+info.Name(), b.lower(p)+"/"+info.Name(), info)

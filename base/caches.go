@@ -96,6 +96,9 @@ type Caches struct {
 	// a walk was started, as [Base.TakeCaches] does for a shared folder.
 	walking atomic.Bool
 	walked  chan struct{}
+	// released is closed once the base stops serving the snapshot (see
+	// [Base.ReleaseCaches]); its walk then ends early.
+	released chan struct{}
 }
 
 // cacheRoot is a local root the snapshot holds, as the folder had it when the
@@ -117,7 +120,7 @@ func (c *Caches) Wait() { <-c.done }
 func (b *Base) newCaches(id string) *Caches {
 	dir := filepath.Join(b.config.StateDir, cachesDir, id)
 	t := filepath.Join(dir, treeDir)
-	c := &Caches{id: id, dir: dir, tree: t, locator: newLocator(b.config.StateDir), virtual: strings.HasPrefix(id, VirtualCachesPrefix), listed: make(chan struct{}), done: make(chan struct{}), walked: make(chan struct{})}
+	c := &Caches{id: id, dir: dir, tree: t, locator: newLocator(b.config.StateDir), virtual: strings.HasPrefix(id, VirtualCachesPrefix), listed: make(chan struct{}), done: make(chan struct{}), walked: make(chan struct{}), released: make(chan struct{})}
 	if !c.virtual || len(b.gitRoots) != 0 {
 		c.files = newTree(t)
 	}
@@ -330,16 +333,20 @@ func (b *Base) CachesIDs() ([]string, error) {
 	return ids, nil
 }
 
-// ReleaseCaches stops serving snapshot id, once a take in progress has ended,
-// closes its open tree and returns its directory, which is the caller's from
-// then on. The registry calls it for snapshots no checkout uses any more and
-// moves the directory to its trash.
+// ReleaseCaches stops serving snapshot id, once a take in progress has ended
+// and its walk of the cache roots stopped, closes its open tree and returns
+// its directory, which is the caller's from then on. The registry calls it for
+// snapshots no checkout uses any more and moves the directory to its trash.
 func (b *Base) ReleaseCaches(id string) string {
 	b.mu.Lock()
 	c := b.caches[id]
 	delete(b.caches, id)
 	b.mu.Unlock()
 	if c != nil {
+		close(c.released)
+		if c.walking.Load() {
+			<-c.walked
+		}
 		c.close()
 	}
 	return filepath.Join(b.config.StateDir, cachesDir, id)

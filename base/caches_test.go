@@ -492,6 +492,40 @@ func TestCacheWalkQueue(t *testing.T) {
 	}
 }
 
+// TestReleasedSnapshotStopsItsWalk ends the walk of a snapshot the base stops
+// serving, here one still queued for a walk slot: the release returns once it
+// ended, and no record is kept in the directory the caller takes over.
+func TestReleasedSnapshotStopsItsWalk(t *testing.T) {
+	repo, dir := repository(t)
+	writeTestFile(t, filepath.Join(dir, "node_modules", "pkg", "index.js"), "v1")
+	b, _ := createTestBase(t, repo, nil)
+	for range cap(walkSlots) {
+		walkSlots <- struct{}{}
+	}
+	defer func() {
+		for range cap(walkSlots) {
+			<-walkSlots
+		}
+	}()
+	c := b.TakeCaches("c1")
+	released := make(chan string, 1)
+	go func() { released <- b.ReleaseCaches("c1") }()
+	var gone string
+	select {
+	case gone = <-released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("release waited for a walk slot")
+	}
+	select {
+	case <-c.walked:
+	default:
+		t.Fatal("the walk of a released snapshot runs on")
+	}
+	if _, err := os.Stat(filepath.Join(gone, heldFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a released snapshot's walk kept a record: %v", err)
+	}
+}
+
 // TestCacheSnapshotsReopenAndRemove keeps a complete snapshot with its fence
 // across a restart, takes an incomplete one again with a new fence, serves
 // nothing of a local root once its base is closed and releases snapshots for
