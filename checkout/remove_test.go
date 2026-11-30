@@ -2,9 +2,12 @@ package checkout
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -114,6 +117,174 @@ func TestRmIfID(t *testing.T) {
 	}
 	if listed = f.ls().Checkouts; len(listed) != 0 {
 		t.Fatalf("checkout survived rm with its current id: %+v", listed)
+	}
+}
+
+// TestTouchAlwaysAdvances checks that every change moves Touched on, also
+// changes within the clock's resolution of each other or of the time Touched
+// last reported, so that rm --if-touched sees each one.
+func TestTouchAlwaysAdvances(t *testing.T) {
+	f := newFixture(t)
+	f.newCheckout(folder(t, map[string]string{"a": "base"}), "c")
+	var s Session
+	if err := f.reg.Enter("c", &s); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Done()
+	last := f.reg.touched(s.record)
+	for i := range 1000 {
+		s.Touch()
+		now := f.reg.touched(s.record)
+		if !now.After(last) {
+			t.Fatalf("change %d left Touched at %v, was %v", i, now, last)
+		}
+		last = now
+	}
+}
+
+// touch changes a checkout's file as a file call through its folder does.
+func (f *fixture) touch(name, p, data string) {
+	f.t.Helper()
+	f.put(name, p, data)
+	var s Session
+	if err := f.reg.Enter(name, &s); err != nil {
+		f.t.Fatal(err)
+	}
+	s.Touch()
+	s.Done()
+}
+
+// lsTouched is checkout name's Touched as a client decodes it from ls --json.
+func (f *fixture) lsTouched(name string) time.Time {
+	f.t.Helper()
+	data, err := json.Marshal(f.ls())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var reply api.LsReply
+	if err := json.Unmarshal(data, &reply); err != nil {
+		f.t.Fatal(err)
+	}
+	for _, c := range reply.Checkouts {
+		if c.Name == name {
+			return c.Touched
+		}
+	}
+	f.t.Fatalf("no checkout %s in ls", name)
+	return time.Time{}
+}
+
+// TestRmIfTouched checks that rm with the Touched a caller read refuses, as a
+// conflict that names the change and keeps the checkout's files, once the
+// checkout changed since, and removes it while it did not.
+func TestRmIfTouched(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	f.newCheckout(folder(t, map[string]string{"a": "base"}), "work")
+	f.touch("work", "a", "inspected")
+	inspected := f.lsTouched("work")
+	f.touch("work", "late", "written after the inspection")
+
+	err := f.reg.Rm(ctx, api.RmArgs{Checkout: "work", IfTouched: inspected})
+	if coded, ok := errors.AsType[*Error](err); !ok || coded.Code != "conflict" || !strings.Contains(coded.Message, "has changed since") {
+		t.Fatalf("rm of a checkout changed since its Touched was read = %v, want the change conflict", err)
+	}
+	if got := f.read("work", "late"); got != "written after the inspection" {
+		t.Fatalf("late write after the refused rm = %q", got)
+	}
+	if err := f.reg.Rm(ctx, api.RmArgs{Checkout: "work", IfTouched: f.lsTouched("work")}); err != nil {
+		t.Fatalf("rm with the current Touched = %v", err)
+	}
+	if listed := f.ls().Checkouts; len(listed) != 0 {
+		t.Fatalf("checkout survived rm with its current Touched: %+v", listed)
+	}
+}
+
+// TestRmIfTouchedSeesGitChanges checks that a commit, which git writes outside
+// the checkout's folder, after the caller read Touched makes rm refuse for the
+// change rather than for the commit, and that checking the commits a removal
+// keeps does not count as a change.
+func TestRmIfTouchedSeesGitChanges(t *testing.T) {
+	ctx := context.Background()
+	f := newLandFixture(t, "HEAD")
+	if err := f.reg.Rm(ctx, api.RmArgs{Checkout: "work", KeepCommits: true, IfTouched: f.lsTouched("work")}); err != nil {
+		t.Fatalf("rm keeping commits with the current Touched = %v", err)
+	}
+
+	f = newLandFixture(t, "HEAD")
+	inspected := f.lsTouched("work")
+	f.commit("after the inspection", map[string]string{"a.txt": "A\n"})
+	err := f.reg.Rm(ctx, api.RmArgs{Checkout: "work", KeepCommits: true, IfTouched: inspected})
+	if coded, ok := errors.AsType[*Error](err); !ok || coded.Code != "conflict" || !strings.Contains(coded.Message, "has changed since") {
+		t.Fatalf("rm of a checkout committed in since its Touched was read = %v, want the change conflict", err)
+	}
+	if len(f.ls().Checkouts) != 1 {
+		t.Fatal("the refused removal removed the checkout")
+	}
+}
+
+// TestDropIfUnused checks that ls names the checkouts and snapshots that sit
+// on each snapshot, past dropped ones; that a plain drop releases a snapshot
+// they sit on while they keep their files; and that drop --if-unused refuses
+// while any is left and drops the snapshot once none is.
+func TestDropIfUnused(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	f.newCheckout(folder(t, map[string]string{"a": "base"}), "app")
+	f.put("app", "a", "first")
+	snap := func() string {
+		reply, err := f.reg.Snap(ctx, api.SnapArgs{Checkout: "app", Wait: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply.Snapshot.ID
+	}
+	deps := func(id string) ([]string, []string) {
+		for _, s := range f.ls().Snapshots {
+			if s.ID == id {
+				return s.DependentCheckouts, s.DependentSnapshots
+			}
+		}
+		t.Fatalf("no snapshot %s in ls", id)
+		return nil, nil
+	}
+	first := snap()
+	if checkouts, snapshots := deps(first); !slices.Equal(checkouts, []string{"app"}) || snapshots != nil {
+		t.Fatalf("dependents of %s = %v, %v; want checkout app", first, checkouts, snapshots)
+	}
+	err := f.reg.Drop(ctx, api.DropArgs{Snapshot: first, IfUnused: true})
+	if coded, ok := errors.AsType[*Error](err); !ok || coded.Code != "conflict" || !strings.Contains(coded.Message, "checkout app") {
+		t.Fatalf("drop --if-unused of the snapshot app sits on = %v, want a conflict naming app", err)
+	}
+
+	if _, err := f.reg.New(ctx, api.NewArgs{Snapshot: first, Name: "child"}); err != nil {
+		t.Fatal(err)
+	}
+	f.put("app", "a", "second")
+	second := snap()
+	if checkouts, snapshots := deps(first); !slices.Equal(checkouts, []string{"child"}) || !slices.Equal(snapshots, []string{second}) {
+		t.Fatalf("dependents of %s = %v, %v; want checkout child and snapshot %s", first, checkouts, snapshots, second)
+	}
+	if err := f.reg.Drop(ctx, api.DropArgs{Snapshot: second}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.read("app", "a"); got != "second" {
+		t.Fatalf("app after dropping the snapshot it sits on reads %q", got)
+	}
+	if checkouts, snapshots := deps(first); !slices.Equal(checkouts, []string{"app", "child"}) || snapshots != nil {
+		t.Fatalf("dependents of %s past dropped %s = %v, %v; want checkouts app and child", first, second, checkouts, snapshots)
+	}
+
+	for _, name := range []string{"app", "child"} {
+		if err := f.reg.Rm(ctx, api.RmArgs{Checkout: name, StickySnapshots: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.reg.Drop(ctx, api.DropArgs{Snapshot: first, IfUnused: true}); err != nil {
+		t.Fatalf("drop --if-unused of a snapshot nothing sits on = %v", err)
+	}
+	if left := f.ls().Snapshots; len(left) != 0 {
+		t.Fatalf("snapshots left = %+v", left)
 	}
 }
 

@@ -1,6 +1,9 @@
 package checkout
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+)
 
 // checkoutSnapshot selects the immutable snapshot under a checkout's writable upper.
 func checkoutSnapshot(h checkoutMeta) string {
@@ -51,6 +54,48 @@ func (r *Registry) retainedLineageLocked() map[string]*snapRecord {
 		visit(checkoutSnapshot(h.meta))
 	}
 	return retained
+}
+
+// dependents names the live checkouts and retained snapshots that sit on one
+// snapshot (see api.Snapshot.DependentCheckouts).
+type dependents struct{ checkouts, snapshots []string }
+
+// dependentsLocked maps each retained snapshot something sits on to its
+// dependents, in name and id order: each live checkout and retained snapshot
+// depends on the nearest retained snapshot below it, past dropped ones.
+func (r *Registry) dependentsLocked() map[string]*dependents {
+	deps := make(map[string]*dependents)
+	below := func(id string) *dependents {
+		for id != "" {
+			if r.snapshots[id] != nil {
+				if deps[id] == nil {
+					deps[id] = &dependents{}
+				}
+				return deps[id]
+			}
+			s := r.lineage[id]
+			if s == nil {
+				break
+			}
+			id = s.stackParent
+		}
+		return nil
+	}
+	for name, h := range r.checkouts {
+		if d := below(checkoutSnapshot(h.meta)); d != nil {
+			d.checkouts = append(d.checkouts, name)
+		}
+	}
+	for id, s := range r.snapshots {
+		if d := below(s.stackParent); d != nil {
+			d.snapshots = append(d.snapshots, id)
+		}
+	}
+	for _, d := range deps {
+		sort.Strings(d.checkouts)
+		sort.Slice(d.snapshots, func(i, j int) bool { return snapshotLess(d.snapshots[i], d.snapshots[j]) })
+	}
+	return deps
 }
 
 // pruneLineageLocked releases unneeded dropped ancestry only after a successful state commit.

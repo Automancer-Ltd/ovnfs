@@ -270,8 +270,28 @@ daemon restarts, and a checkout recreated under the same name has a different
 id. A mismatch refuses removal even with `--force`. A CLI connected to an
 older daemon refuses `--if-id` rather than falling back to removal by name.
 Admin clients can check for the `rm.if_id` feature and pass `if_id`; a
-mismatch returns `conflict`. This guard does not check for writes made to
-the same checkout after it was inspected.
+mismatch returns `conflict`.
+
+To also keep what was written after the inspection, save the checkout's
+`touched` from the same `ls --json` and use `ovnfs rm NAME --if-touched TIME`.
+`touched` moves on every change through the checkout's folder (writes, also
+those still held in memory, creates, renames, removes, mode and time changes)
+and on git changes to its index or `HEAD`. `rm` compares it while the
+checkout's file calls wait, so a write either moved it and `rm` refuses,
+keeping the checkout, or fails because the checkout is gone. Writes a client
+still caches count only once it sends them: close or `fsync` the files first.
+Creating a branch or tag that `HEAD` does not move is not a change. Admin
+clients check for `rm.if_touched` and pass `if_touched`; a change returns
+`conflict`, with a message that says the checkout has changed since then.
+
+`ls --json` lists, for each snapshot, the live checkouts and the retained
+snapshots that sit on it (`dependent_checkouts`, `dependent_snapshots`): a
+checkout opened or forked from it, the checkout it was taken of until that
+checkout's next snapshot, and that next snapshot, past dropped ones. A plain
+`drop` releases the snapshot anyway; they keep their files, but nothing can
+open a checkout from it again. `ovnfs drop SNAP --if-unused` (`if_unused`,
+feature `drop.if_unused`) refuses with `conflict` while any remains, checked
+in the same step as the release.
 
 `new` on a checkout's root normally forks it. With `--rev`, `new` and `run`
 instead resolve the revision in that checkout's private Git directory,

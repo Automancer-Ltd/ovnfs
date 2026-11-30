@@ -874,6 +874,7 @@ type rmCmd struct {
 	Force           bool    `name:"force" short:"f" help:"remove even a checkout holding commits its folder's repository lacks"`
 	StickySnapshots bool    `name:"sticky-snapshots" help:"retain snapshots of the removed checkout"`
 	IfID            *string `name:"if-id" help:"remove only the checkout instance with this id (see ls --json)"`
+	IfTouched       *string `name:"if-touched" placeholder:"TIME" help:"remove only a checkout unchanged since this touched time (see ls --json)"`
 }
 
 func (cmd *rmCmd) Run(c *cli) error {
@@ -884,6 +885,13 @@ func (cmd *rmCmd) Run(c *cli) error {
 		}
 		a.IfID = api.CheckoutID(*cmd.IfID)
 	}
+	if cmd.IfTouched != nil {
+		touched, err := time.Parse(time.RFC3339Nano, *cmd.IfTouched)
+		if err != nil || touched.IsZero() {
+			return fmt.Errorf("rm: --if-touched needs the checkout's touched time from ls --json, as %q", time.RFC3339Nano)
+		}
+		a.IfTouched = touched
+	}
 	client, err := c.client()
 	if err != nil {
 		return err
@@ -891,6 +899,9 @@ func (cmd *rmCmd) Run(c *cli) error {
 	features := client.Welcome().Features
 	if a.IfID != "" && !slices.Contains(features, "rm.if_id") {
 		return errors.New("rm: the running daemon does not support --if-id; restart it with this version of ovnfs")
+	}
+	if !a.IfTouched.IsZero() && !slices.Contains(features, "rm.if_touched") {
+		return errors.New("rm: the running daemon does not support --if-touched; restart it with this version of ovnfs")
 	}
 	// A daemon that predates the check refuses the field itself.
 	a.KeepCommits = !cmd.Force && slices.Contains(features, "rm.keep_commits")
@@ -988,11 +999,12 @@ func (cmd *shareCmd) Run(c *cli) error {
 // dropCmd releases a snapshot.
 type dropCmd struct {
 	Snapshot string `arg:"" name:"SNAP" help:"snapshot to release" completion-predictor:"snapshot"`
+	IfUnused bool   `name:"if-unused" help:"refuse while a checkout or another snapshot depends on it (see ls --json)"`
 }
 
 func (cmd *dropCmd) Run(c *cli) error {
-	_, err := call[json.RawMessage](c, "drop", api.DropArgs{Snapshot: cmd.Snapshot})
-	return err
+	_, err := call[json.RawMessage](c, "drop", api.DropArgs{Snapshot: cmd.Snapshot, IfUnused: cmd.IfUnused})
+	return c.predates(err, err != nil && cmd.IfUnused, "drop.if_unused", "drop --if-unused")
 }
 
 // explainCmd prints the class of one path and the rule that decided it.

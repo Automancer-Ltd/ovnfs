@@ -252,7 +252,7 @@ type checkoutRecord struct {
 	retired    atomic.Bool
 	merge      sync.Mutex   // serializes apply and pull, which rewrite meta.MergeBases; taken before freeze and Registry.mu
 	git        gitCache     // stored files of the private git directory, for the next snapshot
-	wrote      atomic.Int64 // unix nanoseconds of the last change through the checkout's folder (see Session.Touch); 0 for none
+	wrote      atomic.Int64 // unix nanoseconds of the last change through the checkout's folder (see Session.Touch), raised to later git changes Registry.touched finds; 0 for none
 	caches     *base.Caches // the cache snapshot meta.Caches names; nil on remote bases and while prepared (see useCaches)
 	calls      *stats.Timer // the file calls made while registered (see Session); nil before, and without Config.Stats
 }
@@ -324,7 +324,19 @@ func (s *Session) pin(h *checkoutRecord) {
 }
 
 // Touch records that the call changed the checkout, for [api.Checkout.Touched].
-func (s *Session) Touch() { s.record.wrote.Store(time.Now().UnixNano()) }
+// The time recorded always advances, past the checkout's creation too, also
+// within the clock's resolution (a coarse wall clock repeats a reading for up
+// to milliseconds on Windows), so a change after a caller read Touched always
+// moves it (api.RmArgs.IfTouched).
+func (s *Session) Touch() {
+	now := max(time.Now().UnixNano(), s.record.meta.Created.UnixNano()+1)
+	for {
+		last := s.record.wrote.Load()
+		if s.record.wrote.CompareAndSwap(last, max(now, last+1)) {
+			return
+		}
+	}
+}
 
 // Done releases the freeze lock; repeated and concurrent calls are harmless.
 // A nil or zero Session has nothing to release.

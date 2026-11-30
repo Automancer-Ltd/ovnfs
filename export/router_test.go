@@ -439,3 +439,88 @@ func TestRouterReadHandlePreservesOffset(t *testing.T) {
 		t.Fatalf("removed checkout handle read = %v", err)
 	}
 }
+
+// TestRouterChangesFenceRemoval checks that every kind of change the file
+// protocols make through the router, held in memory or not, moves the
+// checkout's Touched, so that rm with the Touched read before it refuses and
+// keeps the change, and rm with the Touched read after it removes the checkout.
+func TestRouterChangesFenceRemoval(t *testing.T) {
+	reg, rt := routerFixture(t, "alpha")
+	ctx := context.Background()
+	touched := func() time.Time {
+		t.Helper()
+		reply, err := reg.Ls(ctx, api.LsArgs{})
+		if err != nil || len(reply.Checkouts) != 1 {
+			t.Fatalf("ls = %+v, %v", reply, err)
+		}
+		return reply.Checkouts[0].Touched
+	}
+	writeFile := func(name string, flag int, data string) error {
+		f, err := rt.OpenFile(name, flag, 0o644)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write([]byte(data)); err != nil {
+			f.Close()
+			return err
+		}
+		return f.Close()
+	}
+	var held billy.File
+	changes := []struct {
+		name   string
+		change func() error
+	}{
+		{"create", func() error { return writeFile("alpha/new", os.O_RDWR|os.O_CREATE|os.O_EXCL, "") }},
+		{"write", func() error { return writeFile("alpha/new", os.O_RDWR, "data") }},
+		{"open", func() (err error) { held, err = rt.OpenFile("alpha/source", os.O_RDWR, 0); return err }},
+		{"write again", func() error { _, err := held.Write([]byte("B")); return err }},
+		{"positioned write", func() error { _, err := held.(io.WriterAt).WriteAt([]byte("E"), 3); return err }},
+		{"truncate", func() error { return held.Truncate(2) }},
+		{"close", func() error { return held.Close() }},
+		{"truncating open", func() error { return writeFile("alpha/new", os.O_RDWR|os.O_TRUNC, "x") }},
+		{"temp file", func() error {
+			f, err := rt.TempFile("alpha", "tmp-")
+			if err == nil {
+				err = f.Close()
+			}
+			return err
+		}},
+		{"mkdir", func() error { return rt.MkdirAll("alpha/dir", 0o755) }},
+		{"rename", func() error { return rt.Rename("alpha/new", "alpha/dir/moved") }},
+		{"chmod", func() error { return rt.Chmod("alpha/dir/moved", 0o600) }},
+		{"chtimes", func() error { return rt.Chtimes("alpha/dir/moved", time.Unix(1, 0), time.Unix(1, 0)) }},
+		{"symlink", func() error { return rt.Symlink("moved", "alpha/dir/link") }},
+		{"link", func() error { return rt.Link("alpha/dir/moved", "alpha/dir/hard") }},
+		{"remove", func() error { return rt.Remove("alpha/dir/hard") }},
+	}
+	last := touched()
+	for _, c := range changes {
+		if err := c.change(); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		now := touched()
+		if c.name == "open" || c.name == "close" {
+			last = now // neither changes the checkout
+			continue
+		}
+		if !now.After(last) {
+			t.Fatalf("%s left Touched at %v, was %v", c.name, now, last)
+		}
+		last = now
+	}
+
+	if err := writeFile("alpha/late", os.O_RDWR|os.O_CREATE, "late"); err != nil {
+		t.Fatal(err)
+	}
+	err := reg.Rm(ctx, api.RmArgs{Checkout: "alpha", IfTouched: last})
+	if coded, ok := errors.AsType[*checkout.Error](err); !ok || coded.Code != "conflict" {
+		t.Fatalf("rm with the Touched read before a write = %v, want conflict", err)
+	}
+	if got := routerContents(t, rt, "alpha/late"); got != "late" {
+		t.Fatalf("write after the read = %q once rm refused", got)
+	}
+	if err := reg.Rm(ctx, api.RmArgs{Checkout: "alpha", IfTouched: touched()}); err != nil {
+		t.Fatalf("rm with the current Touched = %v", err)
+	}
+}

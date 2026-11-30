@@ -759,11 +759,15 @@ func (r *Registry) Ls(ctx context.Context, args api.LsArgs) (api.LsReply, error)
 		reply.Checkouts = append(reply.Checkouts, c.Checkout)
 	}
 	r.mu.RLock()
+	deps := r.dependentsLocked()
 	for _, s := range r.snapshots {
 		owned := s.meta.Life != 0 && listed[s.meta.Checkout] == s.meta.Life
 		if all || owned {
 			snap := snapshotOf(s.meta)
 			snap.Orphan = !owned
+			if d := deps[s.meta.ID]; d != nil {
+				snap.DependentCheckouts, snap.DependentSnapshots = d.checkouts, d.snapshots
+			}
 			reply.Snapshots = append(reply.Snapshots, snap)
 		}
 	}
@@ -848,12 +852,11 @@ func (h *checkoutRecord) source() string {
 
 // touched is when a checkout last changed: through its folder (see
 // [Session.Touch]) or in its private git directory, which git writes outside the
-// folder; its creation when neither changed since.
+// folder; its creation when neither changed since. It raises h.wrote to a later
+// git change it finds, so that the next change through the folder moves it on
+// even while the clock still reads the time of the git change.
 func (r *Registry) touched(h *checkoutRecord) time.Time {
-	t := h.meta.Created
-	if wrote := time.Unix(0, h.wrote.Load()); wrote.After(t) {
-		t = wrote
-	}
+	t := time.Unix(0, h.wrote.Load())
 	if h.meta.Git {
 		// Replacing the index (staging, committing) changes the directory; moving
 		// HEAD appends to its log.
@@ -863,6 +866,14 @@ func (r *Registry) touched(h *checkoutRecord) time.Time {
 				t = info.ModTime()
 			}
 		}
+		for n := t.UnixNano(); ; {
+			if last := h.wrote.Load(); last >= n || h.wrote.CompareAndSwap(last, n) {
+				break
+			}
+		}
+	}
+	if h.meta.Created.After(t) {
+		t = h.meta.Created
 	}
 	return t.UTC()
 }

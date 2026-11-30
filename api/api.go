@@ -25,10 +25,12 @@ var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob"
 // "new.base_checkout" (NewArgs.Base takes a checkout's name),
 // "glob.git_markers" (GlobArgs.GitMarkers), "land.rebase" (LandArgs.Rebase),
 // "land.skip_dirty" (LandArgs.SkipDirty), "new.session" (NewArgs.Session),
-// "fork.session" (ForkArgs.Session) and "rm.if_id" (RmArgs.IfID).
+// "fork.session" (ForkArgs.Session), "rm.if_id" (RmArgs.IfID),
+// "rm.if_touched" (RmArgs.IfTouched) and "drop.if_unused" (DropArgs.IfUnused,
+// with Snapshot.DependentCheckouts and Snapshot.DependentSnapshots in ls).
 var Features = []string{"new.base", "diff.binary", "ls.select", "rm.sticky_snapshots", "prune.sticky_snapshots", "stop.keep_mount",
 	"pull.folder", "apply.atomic", "rm.keep_commits", "diff.paths", "diff.stat", "new.base_checkout", "glob.git_markers", "land.rebase",
-	"land.skip_dirty", "new.session", "fork.session", "rm.if_id"}
+	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused"}
 
 // CheckoutID identifies one checkout instance, regardless of its name.
 type CheckoutID string
@@ -72,6 +74,12 @@ type Snapshot struct {
 	Created  time.Time `json:"created"`
 	Tree     string    `json:"tree,omitempty"`
 	Orphan   bool      `json:"orphan,omitempty"` // ls found no live checkout known to own this snapshot
+	// DependentCheckouts and DependentSnapshots name the live checkouts and the
+	// retained snapshots that sit on this one, directly or through dropped
+	// snapshots: a checkout opened or forked from it, the checkout it was
+	// taken of until that one's next snapshot, and that next snapshot.
+	DependentCheckouts []string `json:"dependent_checkouts,omitempty"`
+	DependentSnapshots []string `json:"dependent_snapshots,omitempty"`
 }
 
 // Rule is one `<class> <predicate>` line and where it came from.
@@ -335,11 +343,15 @@ type LandReply struct {
 // folder's repository reaches them, as after a land or an apply to a branch,
 // and the checkout pushed them to no remote. The removal would lose them.
 // IfID refuses, with code "conflict", if the named checkout has a different id.
+// IfTouched refuses, with code "conflict", if the checkout's Touched is no
+// longer this value read from ls: it changed since. Both are checked while
+// the checkout's file calls wait, so a change either counts or fails.
 type RmArgs struct {
 	Checkout        string     `json:"checkout"`
 	StickySnapshots bool       `json:"sticky_snapshots,omitempty"`
 	KeepCommits     bool       `json:"keep_commits,omitempty"`
 	IfID            CheckoutID `json:"if_id,omitempty"`
+	IfTouched       time.Time  `json:"if_touched,omitzero"`
 }
 
 // PruneArgs removes the checkouts Select picks and their unused snapshots unless
@@ -355,9 +367,12 @@ type PruneReply struct {
 	Removed []Checkout `json:"removed"`
 }
 
-// DropArgs releases a snapshot.
+// DropArgs releases a snapshot. IfUnused refuses, with code "conflict", while
+// a checkout or another snapshot depends on it (Snapshot.DependentCheckouts,
+// Snapshot.DependentSnapshots); the check and the release are one step.
 type DropArgs struct {
 	Snapshot string `json:"snapshot"`
+	IfUnused bool   `json:"if_unused,omitempty"`
 }
 
 // ExplainArgs asks which class a path gets and which rule decided it.

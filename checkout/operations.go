@@ -1562,13 +1562,21 @@ func (r *Registry) keepCommits(ctx context.Context, name string) error {
 		name, what, name, name, name, them, note)
 }
 
-// staleID refuses the removal of h, with code "conflict", when the caller's id
-// (api.RmArgs.IfID) names another checkout that had its name.
-func staleID(h *checkoutRecord, id api.CheckoutID) error {
-	if id == "" || id == api.CheckoutID(h.meta.ID) {
+// fenced refuses the removal args asks for of h, with code "conflict", when
+// the caller's id (api.RmArgs.IfID) names another checkout that had its name,
+// or when h changed since the caller read its Touched (api.RmArgs.IfTouched).
+func (r *Registry) fenced(h *checkoutRecord, args api.RmArgs) error {
+	if args.IfID != "" && args.IfID != api.CheckoutID(h.meta.ID) {
+		return failure("conflict", "checkout %s has a different id; not removed", h.meta.Name)
+	}
+	if args.IfTouched.IsZero() {
 		return nil
 	}
-	return failure("conflict", "checkout %s has a different id; not removed", h.meta.Name)
+	if touched := r.touched(h); !touched.Equal(args.IfTouched) {
+		return failure("conflict", "checkout %s has changed since it was touched at %s (touched now %s); not removed",
+			h.meta.Name, args.IfTouched.UTC().Format(time.RFC3339Nano), touched.Format(time.RFC3339Nano))
+	}
+	return nil
 }
 
 // remove is Rm, except that with picked set it keeps a checkout whose Touched is
@@ -1576,16 +1584,17 @@ func staleID(h *checkoutRecord, id api.CheckoutID) error {
 func (r *Registry) remove(ctx context.Context, args api.RmArgs, picked time.Time) (bool, error) {
 	name := args.Checkout
 	if args.KeepCommits {
-		// A stale id means the caller inspected another checkout of this name:
-		// say so before naming this one's commits, whose --force hint would
-		// only lead to the id refusal.
+		// A stale id or Touched means the caller inspected another checkout of
+		// this name or an earlier state: say so before naming this one's
+		// commits, whose --force hint would only lead to that refusal.
 		r.mu.RLock()
-		h := r.checkouts[name]
+		var err error
+		if h := r.checkouts[name]; h != nil {
+			err = r.fenced(h, args)
+		}
 		r.mu.RUnlock()
-		if h != nil {
-			if err := staleID(h, args.IfID); err != nil {
-				return false, err
-			}
+		if err != nil {
+			return false, err
 		}
 		if err := r.keepCommits(ctx, name); err != nil {
 			return false, err
@@ -1616,7 +1625,7 @@ func (r *Registry) remove(ctx context.Context, args api.RmArgs, picked time.Time
 		return false, err
 	}
 	// The freeze lock waits out file calls in flight, so none touches it from here.
-	if err := staleID(h, args.IfID); err != nil {
+	if err := r.fenced(h, args); err != nil {
 		r.mu.Unlock()
 		h.freeze.Unlock()
 		return false, err
@@ -1733,6 +1742,24 @@ func (r *Registry) Drop(ctx context.Context, args api.DropArgs) error {
 	defer r.mu.Unlock()
 	if r.closed {
 		return failure("io", "registry is closed")
+	}
+	if args.IfUnused {
+		if d := r.dependentsLocked()[args.Snapshot]; d != nil {
+			var on []string
+			for _, kind := range [...]struct {
+				name  string
+				names []string
+			}{{"checkout", d.checkouts}, {"snapshot", d.snapshots}} {
+				switch len(kind.names) {
+				case 0:
+				case 1:
+					on = append(on, kind.name+" "+kind.names[0])
+				default:
+					on = append(on, kind.name+"s "+strings.Join(kind.names, ", "))
+				}
+			}
+			return failure("conflict", "snapshot %s is in use by %s; not dropped", args.Snapshot, strings.Join(on, " and "))
+		}
 	}
 	return r.dropLocked(args.Snapshot)
 }
