@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -64,7 +65,8 @@ func (e heldEntry) same(o heldEntry) bool {
 	return e.ino == o.ino && e.typ == o.typ && e.size == o.size && e.mtime == o.mtime
 }
 
-// sumOf returns the sum of the bytes of the open file, read from its start.
+// sumOf returns the sum of the bytes of the open file, read from its start
+// without moving its offset: a reader of the descriptor keeps its place.
 // It fails when the file is not the entry e when read, or changes while it is
 // read: the caller then answers for it as it did before.
 func sumOf(file *os.File, e heldEntry) ([sumSize]byte, error) {
@@ -81,11 +83,8 @@ func sumOf(file *os.File, e heldEntry) ([sumSize]byte, error) {
 	if err != nil || !ok || !now.same(e) {
 		return sum, fs.ErrInvalid
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return sum, err
-	}
 	h := sha256.New()
-	if _, err := io.Copy(h, file); err != nil {
+	if _, err := io.Copy(h, io.NewSectionReader(file, 0, math.MaxInt64)); err != nil {
 		return sum, err
 	}
 	if after, err := fsys.FileChangeTime(file); err != nil || after != before {

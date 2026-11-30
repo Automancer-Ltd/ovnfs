@@ -12,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stencil-hq/ovnfs/internal/hostfile"
@@ -294,6 +295,45 @@ func TestFencedFileStaysWhenTheFolderRelinks(t *testing.T) {
 	}
 	if got := read(t, view, "node_modules/pkg/stored.js"); got != "v1" {
 		t.Errorf("stored.js, linked after a restart and never read before it = %q, want v1", got)
+	}
+}
+
+// TestFencedFileReadsOnAcrossARelink reads a held cache-root file in order
+// while the folder links another name to it: the sum the record takes past
+// the fence must not move the reader's offset, or the copy ends early.
+func TestFencedFileReadsOnAcrossARelink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a Windows stat carries no link count")
+	}
+	repo, dir := repository(t)
+	pkg := filepath.Join(dir, "node_modules", "pkg")
+	writeTestFile(t, filepath.Join(pkg, "index.js"), "0123456789")
+	links := filepath.Join(dir, "links")
+	writeTestFile(t, filepath.Join(links, ".keep"), "")
+	b, _ := createTestBase(t, repo, nil)
+	c := b.TakeCaches("c1")
+	<-c.walked
+	c.Wait()
+	handle, err := b.Bottom(c).Open("node_modules/pkg/index.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	buf := make([]byte, 4)
+	n, err := handle.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := slices.Clone(buf[:n])
+	if err := os.Link(filepath.Join(pkg, "index.js"), filepath.Join(links, "index.js")); err != nil {
+		t.Fatal(err)
+	}
+	rest, err := io.ReadAll(iotest.OneByteReader(handle))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got = append(got, rest...); string(got) != "0123456789" {
+		t.Errorf("read in order across a link change = %q, want 0123456789", got)
 	}
 }
 
