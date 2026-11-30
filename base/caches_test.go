@@ -576,7 +576,8 @@ func TestCacheWalkQueue(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("snapshot %s never walked once the slots were free", c.id)
 		}
-		if _, ok := c.heldFiles.get("node_modules/pkg/index.js"); !ok {
+		// A Windows stat carries no inode, so a walk there holds no records.
+		if _, ok := c.heldFiles.get("node_modules/pkg/index.js"); !ok && runtime.GOOS != "windows" {
 			t.Errorf("snapshot %s holds no record of a file its fence showed", c.id)
 		}
 	}
