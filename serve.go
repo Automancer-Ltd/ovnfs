@@ -723,6 +723,10 @@ func strandedMountPoint(mount string, err error) bool {
 	if !errors.As(err, &exit) || exit.ExitCode() != 16 || mounted(mount) {
 		return false
 	}
+	// A link is the user's own: moving it would replace it with a directory.
+	if fi, err := os.Lstat(mount); err != nil || !fi.IsDir() {
+		return false
+	}
 	entries, err := os.ReadDir(mount)
 	return err == nil && len(entries) == 0
 }

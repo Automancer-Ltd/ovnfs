@@ -60,16 +60,24 @@ func TestAttachMovesBusyEmptyMountPoint(t *testing.T) {
 func TestAttachKeepsBusyMountPoint(t *testing.T) {
 	for _, tc := range []struct {
 		name, status string
-		file         bool
+		file, link   bool
 	}{
-		{"busy with entries", "16", true},
-		{"other failure", "1", false},
+		{"busy with entries", "16", true, false},
+		{"busy link", "16", false, true},
+		{"other failure", "1", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeMountNFS(t, tc.status, tc.status)
 			mount := filepath.Join(t.TempDir(), "mnt")
 			if err := os.Mkdir(mount, 0o755); err != nil {
 				t.Fatal(err)
+			}
+			if tc.link {
+				target := mount
+				mount = filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(target, mount); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.file {
 				if err := os.WriteFile(filepath.Join(mount, "a.txt"), nil, 0o644); err != nil {
