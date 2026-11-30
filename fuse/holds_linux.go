@@ -32,6 +32,15 @@ import (
 // every inode still referenced, so a working directory or an open file keeps
 // its lookups and the checkout stays active. Without that notification the
 // kernel drops nothing, and checkouts read active until memory pressure does.
+//
+// A name the kernel looked up and found absent gets no inode to forget: the
+// kernel caches a negative dentry, which holds its parent directory, and
+// pruning inodes cannot drop it. A tree with a parent that is held for that
+// reason never reads quiescent: git's untracked scan probes many absent
+// names, and a worker's stat of a missing path does the same. The slot
+// therefore records each absent (parent, name) the kernel asked for, and an
+// idle pass asks the kernel to drop that entry (FUSE_NOTIFY_INVAL_ENTRY)
+// before pruning; the forgets it brings then release the parents.
 
 // pruneBatch bounds the node ids of one prune notification.
 const pruneBatch = 1024
@@ -39,6 +48,12 @@ const pruneBatch = 1024
 // repruneEvery is how many prune delays pass before a checkout nothing
 // changed in is pruned again.
 const repruneEvery = 3
+
+// negKey names one entry the kernel looked up and found absent.
+type negKey struct {
+	parent uint64
+	name   string
+}
 
 // slotHolds counts what the kernel holds in one checkout slot.
 type slotHolds struct {
@@ -48,11 +63,12 @@ type slotHolds struct {
 	changes  atomic.Uint64 // requests ended and forgets received, to prune only after a change
 
 	mu       sync.Mutex
-	nodes    map[uint64]uint64 // mu: kernel lookups per node id
-	lookups  uint64            // mu: their sum
-	broken   bool              // mu: a FORGET gave back more than was counted
-	pruned   uint64            // mu: changes when the slot was last pruned
-	prunedAt int64             // mu: Unix nanoseconds of that prune
+	nodes    map[uint64]uint64   // mu: kernel lookups per node id
+	lookups  uint64              // mu: their sum
+	negs     map[negKey]struct{} // mu: names the kernel holds as absent, pinning their parents
+	broken   bool                // mu: a FORGET gave back more than was counted
+	pruned   uint64              // mu: changes when the slot was last pruned
+	prunedAt int64               // mu: Unix nanoseconds of that prune
 }
 
 // viewHolds holds every slot's counts, made on first use.
@@ -69,7 +85,7 @@ func (v *viewHolds) at(slot uint16) *slotHolds {
 	if h := v.slots[slot].Load(); h != nil {
 		return h
 	}
-	fresh := &slotHolds{nodes: make(map[uint64]uint64)}
+	fresh := &slotHolds{nodes: make(map[uint64]uint64), negs: make(map[negKey]struct{})}
 	if v.slots[slot].CompareAndSwap(nil, fresh) {
 		return fresh
 	}
@@ -131,6 +147,15 @@ func (x *exportFS) Forget(ino, nlookup uint64) {
 	h.changes.Add(1)
 }
 
+// missed records that the kernel looked name up in parent and found nothing.
+// The negative dentry it keeps holds parent until the daemon asks the kernel
+// to drop the entry on an idle pass (see pruneIdle).
+func (h *slotHolds) missed(parent uint64, name string) {
+	h.mu.Lock()
+	h.negs[negKey{parent: parent, name: name}] = struct{}{}
+	h.mu.Unlock()
+}
+
 // Holds reports what the kernel holds in the checkout of export slot: open
 // handles, requests in flight and inodes it has not forgotten. ok is false
 // once the counts cannot be trusted.
@@ -163,7 +188,9 @@ func (s *Server) Since() time.Time { return s.since }
 
 // pruneIdle asks the kernel, every half delay until stop closes, to drop the
 // unused inodes of each checkout idle for delay that changed since its last
-// prune. The forgets a prune brings count as a change, so the next pass
+// prune, after asking it to drop the absent names the checkout still holds:
+// a negative dentry has no inode to prune, but it keeps its parent. The
+// forgets these notifications bring count as a change, so the next pass
 // reaches the parent directories the last one freed. A checkout whose
 // remaining inodes are all in use stops changing; it is pruned again only
 // every repruneEvery delays, since what releases an inode, such as a
@@ -181,6 +208,10 @@ func (x *exportFS) pruneIdle(stop <-chan struct{}, delay time.Duration) {
 			continue
 		}
 		now := time.Now().UnixNano()
+		inval := !x.noInvalidate.Load() && x.kernel.KernelSettings().SupportsNotify(gofuse.NOTIFY_INVAL_ENTRY)
+		if !inval && !x.noInvalidate.Load() {
+			x.noInvalidate.Store(true)
+		}
 		for i := range x.views.slots {
 			h := x.views.slots[i].Load()
 			if h == nil || h.inflight.Load() > 0 || h.handles.Load() > 0 || now-h.idleAt.Load() < int64(delay) {
@@ -188,7 +219,23 @@ func (x *exportFS) pruneIdle(stop <-chan struct{}, delay time.Duration) {
 			}
 			changes := h.changes.Load()
 			h.mu.Lock()
-			if h.lookups == 0 || h.pruned == changes && now-h.prunedAt < repruneEvery*int64(delay) {
+			var negs []negKey
+			switch {
+			case len(h.negs) > 0 && inval:
+				negs = make([]negKey, 0, len(h.negs))
+				for k := range h.negs {
+					negs = append(negs, k)
+				}
+				clear(h.negs)
+			case len(h.negs) > 0:
+				// No way to drop them; forget the records rather than grow.
+				clear(h.negs)
+			}
+			if h.lookups == 0 && len(negs) == 0 {
+				h.mu.Unlock()
+				continue
+			}
+			if len(negs) == 0 && h.pruned == changes && now-h.prunedAt < repruneEvery*int64(delay) {
 				h.mu.Unlock()
 				continue
 			}
@@ -198,6 +245,15 @@ func (x *exportFS) pruneIdle(stop <-chan struct{}, delay time.Duration) {
 				ids = append(ids, ino)
 			}
 			h.mu.Unlock()
+			// Dropping the absent entries releases the parents they held, so
+			// the following prune can forget those too. Their FORGETs arrive
+			// later and prune the rest on the next pass.
+			for _, n := range negs {
+				if st := x.kernel.EntryNotify(n.parent, n.name); st == gofuse.ENOSYS {
+					x.noInvalidate.Store(true)
+					break
+				}
+			}
 			for len(ids) > 0 {
 				n := min(len(ids), pruneBatch)
 				if st := x.kernel.PruneNotify(ids[:n]); st == gofuse.ENOSYS {
