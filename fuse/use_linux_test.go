@@ -330,12 +330,32 @@ func TestReclaimStaleGeneration(t *testing.T) {
 	if after := tree(t, f.path("alpha")); !maps.Equal(view, after) {
 		t.Fatal("the refused reclaim changed the checkout")
 	}
-	dry := f.reclaim(t, "alpha", f.waitUse(t, "alpha", api.UseQuiescent).Generation, true, "node_modules")
-	if dry.Result != api.ReclaimDryRun || dry.ReclaimedBytes == 0 || len(dry.Removed) != 1 {
-		t.Fatalf("dry run = %+v, want node_modules and its bytes", dry)
+	// A dry run spills memory files to the upper, as the reclaim would, and
+	// changes nothing else; a second one changes nothing at all.
+	var flushed map[string]string
+	var answer api.ReclaimReply
+	for i := range 2 {
+		dry := f.reclaim(t, "alpha", f.waitUse(t, "alpha", api.UseQuiescent).Generation, true, "node_modules")
+		if dry.Result != api.ReclaimDryRun || dry.ReclaimedBytes == 0 || len(dry.Removed) != 1 {
+			t.Fatalf("dry run = %+v, want node_modules and its bytes", dry)
+		}
+		if i == 0 {
+			flushed, answer = tree(t, upper), dry
+			continue
+		}
+		if !maps.Equal(flushed, tree(t, upper)) {
+			t.Fatal("a second dry run changed the upper")
+		}
+		if dry.ReclaimedBytes != answer.ReclaimedBytes {
+			t.Fatalf("dry runs answered %d then %d bytes", answer.ReclaimedBytes, dry.ReclaimedBytes)
+		}
 	}
-	if after := tree(t, upper); !maps.Equal(before, after) {
-		t.Fatal("the dry run changed the upper")
+	if after := tree(t, f.path("alpha")); !maps.Equal(view, after) {
+		t.Fatal("the dry runs changed the checkout")
+	}
+	real := f.reclaim(t, "alpha", f.waitUse(t, "alpha", api.UseQuiescent).Generation, false, "node_modules")
+	if real.Result != api.Reclaimed || real.ReclaimedBytes != answer.ReclaimedBytes {
+		t.Fatalf("reclaim = %+v, want the dry run's %d bytes", real, answer.ReclaimedBytes)
 	}
 }
 
@@ -463,5 +483,43 @@ func TestReclaimRefusesPathsOffTheList(t *testing.T) {
 	}
 	if _, err := f.reg.Reclaim(context.Background(), api.ReclaimArgs{Checkout: "alpha", Paths: []string{"node_modules"}}); err == nil {
 		t.Error("a reclaim without a generation was accepted")
+	}
+}
+
+// TestReclaimAllOrNothing: when one path cannot move, the paths moved
+// before it move back, the checkout keeps working on its old overlay, and
+// the reclaim reports an error with nothing removed.
+func TestReclaimAllOrNothing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the directory mode that makes the second rename fail")
+	}
+	f, _ := newUseFixture(t, nil)
+	writeTree(t, f.path("alpha/node_modules"), 12)
+	writeTree(t, f.path("alpha/packages/app/node_modules"), 12)
+	gen := f.waitUse(t, "alpha", api.UseQuiescent).Generation
+	// A dry run spills memory files first, so the hashes below see the whole trees.
+	f.reclaim(t, "alpha", gen, true, "node_modules", "packages/app/node_modules")
+	upper := filepath.Join(f.state, "uppers", "alpha")
+	before := tree(t, upper)
+	locked := filepath.Join(upper, "packages", "app")
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(locked, 0o755)
+	_, err := f.reg.Reclaim(context.Background(), api.ReclaimArgs{Checkout: "alpha", Paths: []string{"node_modules", "packages/app/node_modules"}, IfGeneration: f.waitUse(t, "alpha", api.UseQuiescent).Generation})
+	if err == nil {
+		t.Fatal("reclaim succeeded although packages/app/node_modules could not move")
+	}
+	if err := os.Chmod(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if after := tree(t, upper); !maps.Equal(before, after) {
+		t.Fatalf("the failed reclaim left the upper changed: %d entries, had %d", len(after), len(before))
+	}
+	f.read(t, "alpha/node_modules/pkg1/f001.js", fmt.Sprintf("module.exports = %d\n%0512d", 1, 1))
+	f.read(t, "alpha/packages/app/node_modules/pkg2/f002.js", fmt.Sprintf("module.exports = %d\n%0512d", 2, 2))
+	r := f.reclaim(t, "alpha", f.waitUse(t, "alpha", api.UseQuiescent).Generation, false, "node_modules", "packages/app/node_modules")
+	if r.Result != api.Reclaimed || len(r.Removed) != 2 {
+		t.Fatalf("reclaim once the directory is writable = %+v", r)
 	}
 }

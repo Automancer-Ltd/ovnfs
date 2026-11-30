@@ -270,6 +270,7 @@ type checkoutRecord struct {
 	// goes down while the checkout exists, across daemon restarts too.
 	use       atomic.Uint64
 	sessions  atomic.Int64 // file calls holding freeze shared now (see Session)
+	ops       atomic.Int64 // operations reading the checkout outside a file call now (see operate)
 	retired   atomic.Bool
 	merge     sync.Mutex   // serializes apply and pull, which rewrite meta.MergeBases; taken before freeze and Registry.mu
 	git       gitCache     // stored files of the private git directory, for the next snapshot

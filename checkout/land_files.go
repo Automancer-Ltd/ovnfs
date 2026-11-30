@@ -76,6 +76,7 @@ func (l *landFiles) plan(h *checkoutRecord, from, to map[string]store.File, base
 // holds, and on them, a pull's merge of the folder's edits, which land carries
 // back to the folder uncommitted.
 func (r *Registry) uncommitted(h *checkoutRecord, l *landFiles) (landed, left []string, err error) {
+	defer h.operate()()
 	live, err := r.liveTree(h)
 	if err != nil {
 		return nil, nil, err
