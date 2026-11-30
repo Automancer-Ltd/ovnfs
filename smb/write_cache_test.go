@@ -710,7 +710,7 @@ func TestSMBWriteCacheOwnerSetupAndProbesKeepCaching(t *testing.T) {
 	}
 	_, reply := owner.ioctl(id, 0xffffffff, nil, 64)
 	owner.expectStatus(reply, statusNotSupported)
-	owner.expectStatus(owner.setInfo(id, 11, nil), statusNotSupported)
+	owner.expectStatus(owner.setInfo(id, 0xfe, nil), statusInvalidInfoClass)
 	zero := make([]byte, 16)
 	binary.LittleEndian.PutUint64(zero[8:], 16)
 	_, reply = owner.ioctl(id, ioctlZeroData, zero, 64)

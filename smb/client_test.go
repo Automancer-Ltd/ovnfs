@@ -509,12 +509,7 @@ func (c *wireClient) create(name string, disposition, options uint32) (wireID, w
 }
 
 // close closes the wire handle and returns its observable protocol result.
-func (c *wireClient) close(id wireID) wireReply {
-	b := make([]byte, 24)
-	binary.LittleEndian.PutUint16(b, 24)
-	copy(b[8:], id[:])
-	return c.exchange(6, b)
-}
+func (c *wireClient) close(id wireID) wireReply { return c.exchange(6, closeBody(id)) }
 
 // read requests bytes at an explicit offset, retaining EOF as a status.
 func (c *wireClient) read(id wireID, offset uint64, length uint32) ([]byte, wireReply) {
@@ -638,6 +633,11 @@ func (c *wireClient) rename(id wireID, target string, replace bool) wireReply {
 	name := wireUTF16(target)
 	binary.LittleEndian.PutUint32(data[16:], uint32(len(name)))
 	return c.setInfo(id, 10, append(data, name...))
+}
+
+// link issues FILE_LINK_INFORMATION, laid out as a rename, with explicit replacement policy.
+func (c *wireClient) link(id wireID, target string, replace bool) wireReply {
+	return c.exchange(17, linkBody(id, target, replace))
 }
 
 // disposition marks an open for deletion on close.

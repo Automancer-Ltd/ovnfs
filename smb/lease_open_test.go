@@ -3,6 +3,8 @@ package smb
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"hash/maphash"
 	"os"
 	"testing"
 	"time"
@@ -126,6 +128,225 @@ func leaseOpenID(t *testing.T, c *wireClient, r wireReply) wireID {
 	var id wireID
 	copy(id[:], r.body[64:80])
 	return id
+}
+
+// The caller cannot acknowledge a break of its own lease while it awaits its
+// link's reply, so the link must not wait for it (each cargo link stalled 35 s).
+func TestSMBLinkDoesNotWaitForTheCallersLease(t *testing.T) {
+	fixture := startSMB(t, nil, func(lower, upper string) { putDiskFile(t, lower, "source", "data") })
+	c := guestClient(t, fixture)
+	key := [16]byte{7}
+	id, _ := leaseResponse(t, c.exchange(5, leaseCreateBody("source", 3, 7, 7, key, [16]byte{}, 0)))
+	sendRaw(t, c, 17, linkBody(id, "linked", false))
+	for broken, linked := false, false; !broken || !linked; {
+		switch r := leaseReceive(t, c); r.command {
+		case 18:
+			broken = bytes.Equal(r.body[8:24], key[:])
+		case 17:
+			c.expectStatus(r, wireSuccess)
+			linked = true
+		}
+	}
+	leaseAcknowledge(c, key)
+	c.expectStatus(c.close(id), wireSuccess)
+}
+
+// A link waits for another client's lease on its source to be broken.
+func TestSMBLinkWaitsForOtherClientsLease(t *testing.T) {
+	fixture := startSMB(t, nil, func(lower, upper string) { putDiskFile(t, lower, "source", "data") })
+	owner, linker := guestClient(t, fixture), guestClient(t, fixture)
+	key := [16]byte{8}
+	held, _ := leaseResponse(t, owner.exchange(5, leaseCreateBody("source", 3, 7, 3, key, [16]byte{}, 0)))
+	// Attributes alone, as Linux's cifs opens a link source: the open leaves
+	// the lease for the link to break.
+	source := openAs(t, linker, "source", 0x80, 7)
+	linker.expectStatus(linker.link(source, "linked", false), statusPending)
+	leaseBreak(t, owner, key)
+	leaseAcknowledge(owner, key)
+	linker.expectStatus(leaseReceive(t, linker), wireSuccess)
+	owner.expectStatus(owner.close(held), wireSuccess)
+}
+
+// Opening one name of a linked file breaks another client's lease on another.
+func TestSMBLinkedNamesShareLeaseBreaks(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		writeCache  bool
+		disposition uint32
+	}{
+		{"open", false, 1},
+		{"overwrite with write caching", true, 5}, // takes the namespace path
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := startSMBWith(t, func(s *Server) { s.WriteCache = tc.writeCache }, func(lower, upper string) { putDiskFile(t, lower, "source", "data") })
+			owner, writer := guestClient(t, fixture), guestClient(t, fixture)
+			linkSource(t, writer)
+			key := [16]byte{9}
+			held, granted := leaseResponse(t, owner.exchange(5, leaseCreateBody("source", 3, 7, 3, key, [16]byte{}, 0)))
+			if granted.state&1 == 0 {
+				t.Fatalf("no read lease to test with: %+v", granted)
+			}
+			_, pending := writer.create("linked", tc.disposition, 0x40)
+			writer.expectStatus(pending, statusPending)
+			leaseBreak(t, owner, key)
+			leaseAcknowledge(owner, key)
+			opened := leaseOpenID(t, writer, leaseReceive(t, writer))
+			writer.expectStatus(writer.write(opened, 0, []byte("DATA")), wireSuccess)
+			readEquals(t, owner, held, "DATA")
+		})
+	}
+}
+
+// An open whose file's stripe precedes its name's, while that stripe is held,
+// must give up its name's stripe and wait for both (see openRegistry.lockAlso).
+func TestSMBLinkedNameOpenWaitsForFileStripe(t *testing.T) {
+	fixture := startSMB(t, nil, nil)
+	backend := fixture.server.FS.(*testBackend)
+	g := &fixture.server.st.opens
+	stripe := func(name string) uint64 { return maphash.String(nameSeed, name) % uint64(len(g.names)) }
+	pick := func(prefix string, ok func(string) bool) string {
+		for i := 0; ; i++ {
+			if name := fmt.Sprintf("%s-%d", prefix, i); ok(name) {
+				return name
+			}
+		}
+	}
+	// The seed is random per process; a source on the last stripe has no later one.
+	source := pick("source", func(n string) bool { return stripe(fileStripe(backend.FileID(n))) < uint64(len(g.names)-1) })
+	file := stripe(fileStripe(backend.FileID(source)))
+	name := pick("linked", func(n string) bool { return stripe(n) > file })
+	owner, writer := guestClient(t, fixture), guestClient(t, fixture)
+	created, r := writer.create(source, 2, 0x40)
+	writer.expectStatus(r, wireSuccess)
+	writer.expectStatus(writer.link(created, name, false), wireSuccess)
+	writer.expectStatus(writer.close(created), wireSuccess)
+	held := openAs(t, owner, source, 0xc0010080, 1) // denies writing
+
+	g.names[file].Lock()
+	done := make(chan wireReply, 1)
+	go func() {
+		defer close(done) // a wire failure ends only this goroutine
+		_, r := writer.create(name, 1, 0x40)
+		done <- r
+	}()
+	select {
+	case <-done:
+		g.names[file].Unlock()
+		t.Fatal("open finished while its file's stripe was held")
+	case <-time.After(200 * time.Millisecond):
+	}
+	g.names[file].Unlock()
+	r, ok := <-done
+	if !ok {
+		t.Fatal("open failed on the wire")
+	}
+	writer.expectStatus(r, statusSharingViolation)
+	owner.expectStatus(owner.close(held), wireSuccess)
+}
+
+// Linking copies a lower file up; a write through the new name must reach a
+// reader that opened the lower copy through the old one.
+func TestSMBLinkedNamesRefreshReaders(t *testing.T) {
+	fixture := startSMB(t, nil, func(lower, upper string) { putDiskFile(t, lower, "source", "data") })
+	reader, writer := guestClient(t, fixture), guestClient(t, fixture)
+	held := openAs(t, reader, "source", 0x1, 7) // FILE_READ_DATA
+	readEquals(t, reader, held, "data")
+	source := openAs(t, writer, "source", 0x80, 7)
+	writer.expectStatus(writer.link(source, "linked", false), wireSuccess)
+	linked := mustOpen(t, writer, "linked", 1, 0x40)
+	writer.expectStatus(writer.write(linked, 0, []byte("DATA")), wireSuccess)
+	readEquals(t, reader, held, "DATA")
+}
+
+// An open of one name that denies writing refuses a write through another.
+func TestSMBLinkedNamesShareSharingModes(t *testing.T) {
+	fixture := startSMB(t, nil, func(lower, upper string) { putDiskFile(t, lower, "source", "data") })
+	owner, writer := guestClient(t, fixture), guestClient(t, fixture)
+	linkSource(t, writer)
+	held := openAs(t, owner, "source", 0xc0010080, 1)
+	_, refused := writer.create("linked", 1, 0x40)
+	writer.expectStatus(refused, statusSharingViolation)
+	owner.expectStatus(owner.close(held), wireSuccess)
+}
+
+// Replacing a target the caller holds leased waits for that break, so the
+// client can close its cached handle instead of the link failing on it.
+func TestSMBLinkReplaceWaitsForCachedTarget(t *testing.T) {
+	fixture := startSMB(t, nil, func(lower, upper string) {
+		putDiskFile(t, lower, "source", "source data")
+		putDiskFile(t, lower, "taken", "taken data")
+	})
+	c := guestClient(t, fixture)
+	key := [16]byte{10}
+	taken, _ := leaseResponse(t, c.exchange(5, leaseCreateBody("taken", 3, 7, 3, key, [16]byte{}, 0)))
+	source := mustOpen(t, c, "source", 1, 0x40)
+	sendRaw(t, c, 17, linkBody(source, "taken", true))
+	for linked := false; !linked; {
+		switch r := leaseReceive(t, c); {
+		case r.command == 18 && bytes.Equal(r.body[8:24], key[:]):
+			sendRaw(t, c, 6, closeBody(taken)) // as a client closes a cached handle
+		case r.command == 17 && r.status != statusPending:
+			c.expectStatus(r, wireSuccess)
+			linked = true
+		}
+	}
+	replaced := mustOpen(t, c, "taken", 1, 0x40)
+	readEquals(t, c, replaced, "source data")
+}
+
+// openAs opens name with the given access and share mode, without a lease.
+func openAs(t *testing.T, c *wireClient, name string, access, share uint32) wireID {
+	t.Helper()
+	b := wireCreateBody(name, 1, 0x40)
+	binary.LittleEndian.PutUint32(b[24:], access)
+	binary.LittleEndian.PutUint32(b[32:], share)
+	return leaseOpenID(t, c, c.exchange(5, b))
+}
+
+// linkSource gives "source" the second name "linked".
+func linkSource(t *testing.T, c *wireClient) {
+	t.Helper()
+	source := mustOpen(t, c, "source", 1, 0x40)
+	c.expectStatus(c.link(source, "linked", false), wireSuccess)
+	c.expectStatus(c.close(source), wireSuccess)
+}
+
+// sendRaw writes one request without reading its reply, for exchanges whose
+// replies interleave with lease breaks.
+func sendRaw(t *testing.T, c *wireClient, command uint16, body []byte) {
+	t.Helper()
+	msg := c.packet(command, body, 0, c.tree, c.session)
+	if len(c.key) != 0 {
+		c.sign(msg)
+	}
+	if err := c.writeFrame(msg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// closeBody is a CLOSE request body.
+func closeBody(id wireID) []byte {
+	b := make([]byte, 24)
+	binary.LittleEndian.PutUint16(b, 24)
+	copy(b[8:], id[:])
+	return b
+}
+
+// linkBody is a SET_INFO FILE_LINK_INFORMATION request body.
+func linkBody(id wireID, target string, replace bool) []byte {
+	data := make([]byte, 20)
+	if replace {
+		data[0] = 1
+	}
+	name := wireUTF16(target)
+	binary.LittleEndian.PutUint32(data[16:], uint32(len(name)))
+	body := make([]byte, 32)
+	binary.LittleEndian.PutUint16(body, 33)
+	body[2], body[3] = 1, 11
+	binary.LittleEndian.PutUint32(body[4:], uint32(len(data)+len(name)))
+	binary.LittleEndian.PutUint16(body[8:], 96)
+	copy(body[16:], id[:])
+	return append(append(body, data...), name...)
 }
 
 // A break may require a same-key reopen to write dirty cached data. It must not

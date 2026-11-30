@@ -5,6 +5,7 @@ import (
 	"hash/maphash"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ type openRegistry struct {
 	mu         sync.Mutex
 	entries    map[*open]bool
 	byPath     map[string]map[*open]struct{} // entries by path; open paths change only under mu
+	byFile     map[uint64]map[*open]struct{} // entries by file id, which a linked file's names share
 	pending    map[string]bool
 	grants     map[*open]*oplockGrant
 	writeGates atomic.Int64
@@ -78,6 +80,24 @@ func (g *openRegistry) lockNames(p, q string) (unlock func()) {
 	}
 }
 
+// lockAlso adds extra's stripe to a transaction holding held's when that keeps
+// stripe order or extra's is free; otherwise (ok false) the caller must restart
+// with lockNames, as waiting out of order could deadlock.
+func (g *openRegistry) lockAlso(held, extra string) (release func(), ok bool) {
+	i := maphash.String(nameSeed, held) % uint64(len(g.names))
+	j := maphash.String(nameSeed, extra) % uint64(len(g.names))
+	switch {
+	case j == i:
+		return func() {}, true
+	case j > i:
+		g.names[j].Lock()
+		return g.names[j].Unlock, true
+	case g.names[j].TryLock():
+		return g.names[j].Unlock, true
+	}
+	return nil, false
+}
+
 // lockAll starts a transaction that may touch any name; unlock ends it.
 func (g *openRegistry) lockAll() (unlock func()) {
 	g.ns.Lock()
@@ -91,9 +111,18 @@ func (g *openRegistry) add(o *open) {
 	if g.entries == nil {
 		g.entries = make(map[*open]bool)
 		g.byPath = make(map[string]map[*open]struct{})
+		g.byFile = make(map[uint64]map[*open]struct{})
 	}
 	g.entries[o] = true
 	g.index(o.path, o)
+	if o.fileID != 0 {
+		set := g.byFile[o.fileID]
+		if set == nil {
+			set = make(map[*open]struct{})
+			g.byFile[o.fileID] = set
+		}
+		set[o] = struct{}{}
+	}
 }
 
 // remove withdraws an open from share-mode checks.
@@ -110,9 +139,15 @@ func (g *openRegistry) dropLocked(o *open) {
 	}
 	delete(g.entries, o)
 	o.mu.Lock()
-	p := o.path
+	p, id := o.path, o.fileID
 	o.mu.Unlock()
 	g.unindex(p, o)
+	if set := g.byFile[id]; set != nil {
+		delete(set, o)
+		if len(set) == 0 {
+			delete(g.byFile, id)
+		}
+	}
 }
 
 // index files o under path p; the caller holds g.mu.
@@ -153,6 +188,25 @@ func (g *openRegistry) at(p string) []*open {
 	out := make([]*open, 0, len(g.byPath[p]))
 	for o := range g.byPath[p] {
 		out = append(out, o)
+	}
+	return out
+}
+
+// atFile snapshots every live open on path p and, with a nonzero id, on that
+// file's other names.
+func (g *openRegistry) atFile(p string, id uint64) []*open {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]*open, 0, len(g.byPath[p]))
+	for o := range g.byPath[p] {
+		out = append(out, o)
+	}
+	if id != 0 {
+		for o := range g.byFile[id] {
+			if _, seen := g.byPath[p][o]; !seen {
+				out = append(out, o)
+			}
+		}
 	}
 	return out
 }
@@ -490,6 +544,9 @@ func handleCreate(r *request) ([]byte, uint32) {
 	return nil, statusPending
 }
 
+// fileStripe names a file's transaction stripe; no path contains a NUL.
+func fileStripe(id uint64) string { return "\x00" + strconv.FormatUint(id, 16) }
+
 // createAttempt validates and commits one CREATE transaction, but never waits with a transaction lock held.
 // Re-resolving the original name after every break also handles renames and reparse changes.
 func createAttempt(r *request, a createArgs, cancelled <-chan struct{}) ([]byte, uint32, []*oplockGrant) {
@@ -513,12 +570,39 @@ func createAttempt(r *request, a createArgs, cancelled <-chan struct{}) ([]byte,
 	}
 	epoch := r.c.srv.st.epoch.Load()
 	name, info, lastLink, st := resolveCreatePath(r.c.srv.FS, a.name, a.options&createOpenReparse != 0)
-	if st == statusSuccess && name != a.name && !exclusive {
+	all := exclusive
+	if st == statusSuccess && name != a.name && !all {
 		// Links led to a name this transaction does not hold.
 		unlock()
 		unlock = g.lockAll()
+		all = true
 		epoch = r.c.srv.st.epoch.Load()
 		name, info, lastLink, st = resolveCreatePath(r.c.srv.FS, a.name, a.options&createOpenReparse != 0)
+	}
+	if st == statusSuccess && !all && info != nil && !info.IsDir() {
+		// Opens of a linked file's names also hold its stripe, so their share
+		// and caching checks see each other. If that costs the name's stripe,
+		// re-resolve, and hold every name if it no longer names this file.
+		if id := r.c.srv.FS.IDOf(name, info); id != 0 {
+			if release, ok := g.lockAlso(a.name, fileStripe(id)); ok {
+				held := unlock
+				unlock = func() {
+					release()
+					held()
+				}
+			} else {
+				unlock()
+				unlock = g.lockNames(a.name, fileStripe(id))
+				epoch = r.c.srv.st.epoch.Load()
+				name, info, lastLink, st = resolveCreatePath(r.c.srv.FS, a.name, a.options&createOpenReparse != 0)
+				if st == statusSuccess && (name != a.name || info == nil || r.c.srv.FS.IDOf(name, info) != id) {
+					unlock()
+					unlock = g.lockAll()
+					epoch = r.c.srv.st.epoch.Load()
+					name, info, lastLink, st = resolveCreatePath(r.c.srv.FS, a.name, a.options&createOpenReparse != 0)
+				}
+			}
+		}
 	}
 	if st != statusSuccess {
 		return nil, st, nil
@@ -545,21 +629,32 @@ func createAttempt(r *request, a createArgs, cancelled <-chan struct{}) ([]byte,
 			return nil, statusInvalidParameter, nil
 		}
 	}
+	// Opens of the file's other names share its data and count as this name's.
+	var id uint64
+	if info != nil {
+		id = r.c.srv.FS.IDOf(a.name, info)
+	}
 	compatible := true
-	for _, o := range g.at(a.name) {
+	for _, o := range g.atFile(a.name, id) {
 		if !shareCompatible(a.access, a.share, o) {
 			compatible = false
 		}
 	}
+	truncating := a.disposition == 0 || a.disposition == 4 || a.disposition == 5
 	var breaks []*oplockGrant
 	if !compatible {
 		// HANDLE caching can retain a locally closed handle with restrictive sharing.
 		// Revoke it before deciding whether a live sharing violation remains.
-		breaks = g.breakDescendants(a.name)
-	} else if a.options&createDeleteOnClose != 0 || r.c.srv.WriteCache && (a.disposition == 0 || a.disposition == 4 || a.disposition == 5) {
-		breaks = g.breakNamespaceSource(r.c, a.name, a.leaseKey, a.oplock == 255 && a.leaseVersion != 0, info != nil && info.IsDir())
+		breaks = g.breakCaching(strings.TrimSuffix(a.name, "/"), true, id, func(*oplockGrant) bool { return true })
+	} else if a.options&createDeleteOnClose != 0 || r.c.srv.WriteCache && truncating {
+		// Deleting a name leaves the data its other names see; truncating does not.
+		var data uint64
+		if truncating {
+			data = id
+		}
+		breaks = g.breakNamespaceSource(r.c, a.name, data, a.leaseKey, a.oplock == 255 && a.leaseVersion != 0, info != nil && info.IsDir())
 	} else if r.c.srv.WriteCache || a.access&(accessReadData|accessWriteData|accessAppendData|accessExecute|accessDelete) != 0 || a.disposition != 1 {
-		breaks = g.breakConflicting(r.c, a.name, a.leaseKey, a.oplock == 255)
+		breaks = g.breakConflicting(r.c, a.name, id, a.leaseKey, a.oplock == 255)
 	}
 	if len(breaks) != 0 {
 		return nil, statusPending, breaks
@@ -758,6 +853,11 @@ func finishCreate(r *request, a createArgs, info os.FileInfo, epoch uint64) ([]b
 		if a.options&createWriteThrough != 0 {
 			flags |= os.O_SYNC
 		}
+		// The file before this open: its readers under any name follow a copy-up.
+		var before uint64
+		if exists {
+			before = fs.IDOf(a.name, info)
+		}
 		o.file, err = fs.OpenFile(a.name, flags, a.mode)
 		if err != nil {
 			return nil, ntinfo.Status(err)
@@ -765,10 +865,17 @@ func finishCreate(r *request, a createArgs, info os.FileInfo, epoch uint64) ([]b
 		// Copy-up changes the backing inode; existing readers must follow the merged object.
 		if flags&os.O_RDWR != 0 {
 			changed = true
-			for _, existing := range r.c.srv.st.opens.at(a.name) {
+			for _, existing := range r.c.srv.st.opens.atFile(a.name, before) {
 				existing.mu.Lock()
 				if existing.file != nil && existing.access&(accessWriteData|accessAppendData) == 0 {
-					replacement, e := fs.OpenFile(a.name, os.O_RDONLY, 0)
+					// Through the reader's own name: below cache roots on Windows,
+					// two files can share an id.
+					replacement, e := fs.OpenFile(existing.path, os.O_RDONLY, 0)
+					if e != nil && existing.path != a.name && os.IsNotExist(e) {
+						// Renamed meanwhile; refreshed when that name is written.
+						existing.mu.Unlock()
+						continue
+					}
 					if e != nil {
 						existing.mu.Unlock()
 						o.file.Close()
@@ -822,6 +929,9 @@ func finishCreate(r *request, a createArgs, info os.FileInfo, epoch uint64) ([]b
 		closeImplicit(o)
 		return nil, statusInternalError
 	}
+	o.mu.Lock()
+	o.fileID = nodeID
+	o.mu.Unlock()
 	g := &r.c.srv.st.opens
 	var leaseFlags uint32
 	a.leaseEpoch, leaseFlags = g.grantCaching(r.c, o, a)
