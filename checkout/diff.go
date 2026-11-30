@@ -119,6 +119,7 @@ func (r *Registry) Diff(ctx context.Context, args api.DiffArgs) (api.DiffReply, 
 	if err != nil {
 		return api.DiffReply{}, coded(err)
 	}
+	defer h.operate()()
 	now, err := r.liveTree(h)
 	if err != nil {
 		return api.DiffReply{}, coded(err)

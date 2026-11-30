@@ -134,15 +134,22 @@ func (x *exportFS) Forget(ino, nlookup uint64) {
 // Holds reports what the kernel holds in the checkout of export slot: open
 // handles, requests in flight and inodes it has not forgotten. ok is false
 // once the counts cannot be trusted.
+//
+// The counts are read in the order a request moves them: in flight first,
+// then handles, then lookups. A request either still shows in flight, or it
+// ended after adding its handle and its references, which the later reads
+// then see.
 func (s *Server) Holds(slot uint16) (handles, inflight, lookups uint64, ok bool) {
 	h := s.fs.views.at(slot)
 	if h == nil {
 		return 0, 0, 0, false
 	}
+	inflight = uint64(max(h.inflight.Load(), 0))
+	handles = uint64(max(h.handles.Load(), 0))
 	h.mu.Lock()
 	lookups, broken := h.lookups, h.broken
 	h.mu.Unlock()
-	return uint64(max(h.handles.Load(), 0)), uint64(max(h.inflight.Load(), 0)), lookups, !broken
+	return handles, inflight, lookups, !broken
 }
 
 // Prunes reports whether the kernel takes FUSE_NOTIFY_PRUNE, without which

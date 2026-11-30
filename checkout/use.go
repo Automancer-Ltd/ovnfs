@@ -69,6 +69,14 @@ func (r *Registry) settle() time.Duration {
 	return DefaultViewSettle
 }
 
+// operate counts an operation that reads h beyond a file call (diff, land,
+// plan, a no-diff pick) as in flight until the returned func runs, so the
+// checkout reads active and reclaim refuses meanwhile.
+func (h *checkoutRecord) operate() (done func()) {
+	h.ops.Add(1)
+	return func() { h.ops.Add(-1) }
+}
+
 // useSeed starts a checkout's public generation (checkoutRecord.use).
 func useSeed() uint64 { return uint64(time.Now().UnixMicro()) }
 
@@ -76,7 +84,7 @@ func useSeed() uint64 { return uint64(time.Now().UnixMicro()) }
 // starts after it either shows in the counts or leaves a higher generation.
 func (r *Registry) useOf(h *checkoutRecord) api.Use {
 	u := api.Use{Generation: h.use.Load()}
-	sessions := h.sessions.Load()
+	sessions := h.sessions.Load() + h.ops.Load()
 	busy := sessions > 0
 	if !busy {
 		// Free means no file call and no operation holds it.
@@ -267,7 +275,7 @@ func (r *Registry) Reclaim(ctx context.Context, args api.ReclaimArgs) (api.Recla
 	}
 	// Under the lock no file call starts; one the file server began before it
 	// shows in its counts, and waits for the lock if it has not entered yet.
-	u := api.Use{Generation: h.use.Load()}
+	u := api.Use{Generation: h.use.Load(), Inflight: uint64(max(h.ops.Load(), 0))}
 	known := r.serverHolds(h, &u)
 	if state := useState(u, known); state != api.UseQuiescent {
 		return refuse(state, "checkout is "+state)
@@ -282,26 +290,11 @@ func (r *Registry) Reclaim(ctx context.Context, args api.ReclaimArgs) (api.Recla
 			}
 		}
 	}
-	// The bytes are counted before memory files spill: those take no disk
-	// space now, and a dry run must give the reclaim's own answer.
-	var present []string
-	for _, p := range paths {
-		if ok, err := upperHolds(h.upper, p); err != nil {
-			return api.ReclaimReply{}, coded(err)
-		} else if ok {
-			present = append(present, filepath.Join(h.upper, filepath.FromSlash(p)))
-		}
-	}
-	freed, err := freedBytes(present)
-	if err != nil {
+	// Memory files reach the upper first, so the upper holds the whole tree,
+	// in a dry run too, which then gives the reclaim's own answer. That moves
+	// no visible file: they would reach the upper anyway.
+	if err := h.fs.Flush(); err != nil {
 		return api.ReclaimReply{}, coded(err)
-	}
-	// Memory files reach the upper first, so the upper holds the whole tree.
-	// A dry run leaves them where they are: it changes nothing.
-	if !args.DryRun {
-		if err := h.fs.Flush(); err != nil {
-			return api.ReclaimReply{}, coded(err)
-		}
 	}
 	var held, roots []string
 	for _, p := range paths {
@@ -316,6 +309,10 @@ func (r *Registry) Reclaim(ctx context.Context, args api.ReclaimArgs) (api.Recla
 			reply.Absent = append(reply.Absent, p)
 		}
 	}
+	freed, err := freedBytes(roots)
+	if err != nil {
+		return api.ReclaimReply{}, coded(err)
+	}
 	reply.ReclaimedBytes, reply.State = freed, api.UseQuiescent
 	if args.DryRun {
 		reply.Result, reply.Generation, reply.Removed = api.ReclaimDryRun, u.Generation, append(reply.Removed, held...)
@@ -323,31 +320,10 @@ func (r *Registry) Reclaim(ctx context.Context, args api.ReclaimArgs) (api.Recla
 	}
 	var moveErr error
 	if len(held) > 0 {
-		// As before a freeze: no descriptor of the old overlay stays open on the upper.
-		h.fs.CloseFiles()
-		trash := filepath.Join(r.config.State, trashDir)
-		for i, p := range held {
-			if moveErr = os.Rename(roots[i], filepath.Join(trash, "reclaim-"+h.meta.dir()+"-"+rand.Text())); moveErr != nil {
-				moveErr = fmt.Errorf("reclaim %s: %w", p, moveErr)
-				break
-			}
-			reply.Removed = append(reply.Removed, p)
-		}
+		moveErr = r.moveAside(h, held, roots)
 	}
-	if len(reply.Removed) > 0 {
-		r.mu.RLock()
-		stack, bottom := h.fs.Stack(), h.base.view.Bottom(h.caches)
-		r.mu.RUnlock()
-		fresh, err := overlay.New(h.upper, stack, bottom, r.config.Memory)
-		if err != nil {
-			moveErr = errors.Join(moveErr, fmt.Errorf("reopen checkout %s: %w", h.meta.Name, err))
-		} else {
-			r.mu.Lock()
-			h.fs = fresh
-			r.mu.Unlock()
-			// Files opened on the old overlay reopen on their next call.
-			h.generation.Add(1)
-		}
+	if moveErr == nil {
+		reply.Removed = append(reply.Removed, held...)
 	}
 	reply.Generation = h.use.Add(1)
 	reply.Result = api.Reclaimed
@@ -367,4 +343,45 @@ func (r *Registry) Reclaim(ctx context.Context, args api.ReclaimArgs) (api.Recla
 		return api.ReclaimReply{}, coded(moveErr)
 	}
 	return reply, nil
+}
+
+// moveAside moves the trees at roots, h's upper paths held, to the trash
+// and reopens h's overlay on the upper without them, all or nothing: when a
+// rename or the reopen fails, the trees moved so far move back and the old
+// overlay, whose index still lists them, stays. Each tree moves with one
+// rename, so a crash leaves it whole or gone. The caller holds h's freeze
+// lock exclusively.
+func (r *Registry) moveAside(h *checkoutRecord, held, roots []string) error {
+	// As before a freeze: no descriptor of the old overlay stays open on the upper.
+	h.fs.CloseFiles()
+	trash := filepath.Join(r.config.State, trashDir)
+	var moved []string
+	undo := func(cause error) error {
+		for i := len(moved) - 1; i >= 0; i-- {
+			if err := os.Rename(moved[i], roots[i]); err != nil {
+				cause = errors.Join(cause, fmt.Errorf("put %s back: %w", held[i], err))
+			}
+		}
+		return cause
+	}
+	for i, p := range held {
+		to := filepath.Join(trash, "reclaim-"+h.meta.dir()+"-"+rand.Text())
+		if err := os.Rename(roots[i], to); err != nil {
+			return undo(fmt.Errorf("reclaim %s: %w", p, err))
+		}
+		moved = append(moved, to)
+	}
+	r.mu.RLock()
+	stack, bottom := h.fs.Stack(), h.base.view.Bottom(h.caches)
+	r.mu.RUnlock()
+	fresh, err := overlay.New(h.upper, stack, bottom, r.config.Memory)
+	if err != nil {
+		return undo(fmt.Errorf("reopen checkout %s: %w", h.meta.Name, err))
+	}
+	r.mu.Lock()
+	h.fs = fresh
+	r.mu.Unlock()
+	// Files opened on the old overlay reopen on their next call.
+	h.generation.Add(1)
+	return nil
 }
