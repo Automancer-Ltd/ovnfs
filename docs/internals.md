@@ -653,7 +653,8 @@ the upper on disk trails it:
   the host differs from the index's is unsettled. The index's times reach the
   host at `Flush`, at a freeze, before the index unloads, for the ancestors of
   a file an `fsync` syncs, and when a call sets the directory's own
-  attributes; a crash leaves a time the host chose, which clients see as one
+  attributes other than its modification time, which replaces the index's
+  instead; a crash leaves a time the host chose, which clients see as one
   more change. Windows, whose native records the index cannot give a time of
   their own, and `--memory 0` keep the host's times: each change stats the
   directory afterwards, and each invisible one restores the time it read

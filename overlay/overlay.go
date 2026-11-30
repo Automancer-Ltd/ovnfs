@@ -1646,7 +1646,7 @@ func (f *FS) Capabilities() billy.Capability { return billy.AllCapabilities }
 // never its target's; hosts without symlink modes refuse it as unsupported.
 func (f *FS) Chmod(name string, mode os.FileMode) error {
 	entry := Clean(name)
-	return f.change(name, "chmod", func(p string) error {
+	return f.change(name, "chmod", false, func(p string) error {
 		// change holds f.mu, so the index has the copied-up entry's kind.
 		if f.index.entries[entry].Kind == KindSymlink {
 			return lchmod(p, mode)
@@ -1660,20 +1660,20 @@ func (f *FS) Chmod(name string, mode os.FileMode) error {
 
 // Lchown changes ownership without following the final symlink.
 func (f *FS) Lchown(name string, uid, gid int) error {
-	return f.change(name, "lchown", func(p string) error { return os.Lchown(p, uid, gid) }, nil)
+	return f.change(name, "lchown", false, func(p string) error { return os.Lchown(p, uid, gid) }, nil)
 }
 
 // Chown changes ownership after copying the entry up. Like Lchown, it never
 // follows a symlink: its target may lie outside the checkout.
 func (f *FS) Chown(name string, uid, gid int) error {
-	return f.change(name, "chown", func(p string) error { return os.Lchown(p, uid, gid) }, nil)
+	return f.change(name, "chown", false, func(p string) error { return os.Lchown(p, uid, gid) }, nil)
 }
 
 // Chtimes changes access and modification times in upper only, of a symlink
 // itself rather than its target; a zero time leaves that time unchanged, as
 // for os.Chtimes.
 func (f *FS) Chtimes(name string, atime, mtime time.Time) error {
-	return f.change(name, "chtimes", func(p string) error { return hostfile.Lchtimes(p, atime, mtime) },
+	return f.change(name, "chtimes", !mtime.IsZero(), func(p string) error { return hostfile.Lchtimes(p, atime, mtime) },
 		func(m *memFile) {
 			if !atime.IsZero() {
 				m.atime = atime
@@ -1688,8 +1688,9 @@ func (f *FS) Chtimes(name string, atime, mtime time.Time) error {
 // upper path, or mem to a memory file. Without mem, a memory file spills first
 // (ownership needs the kernel's permission checks). host must not follow a
 // symlink: a target inside the mount would re-enter the daemon, which waits
-// for f.mu.
-func (f *FS) change(name, op string, host func(string) error, mem func(*memFile)) error {
+// for f.mu. retime reports that host sets the modification time: an unsettled
+// directory's indexed time is then replaced, not written to the host first.
+func (f *FS) change(name, op string, retime bool, host func(string) error, mem func(*memFile)) error {
 	f.await(name)
 	p := Clean(name)
 	err := f.lockPaths(p)
@@ -1725,7 +1726,7 @@ retry:
 			goto retry
 		}
 	}
-	if _, ok := f.unsettled[p]; ok {
+	if _, ok := f.unsettled[p]; ok && !retime {
 		// The host change re-reads the directory, whose time must be the index's.
 		if err := f.settleDir(p, f.up(p)); err != nil {
 			return upperError(err)
@@ -1733,6 +1734,9 @@ retry:
 	}
 	if err := host(f.up(p)); err != nil {
 		return err
+	}
+	if retime {
+		delete(f.unsettled, p) // the host has the time the caller chose
 	}
 	return f.refresh(p)
 }
