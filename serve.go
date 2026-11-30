@@ -107,6 +107,7 @@ func serveDefaults(conf manifest.Daemon) kong.Option {
 		"fsync_default":       cmp.Or(os.Getenv("OVNFS_FSYNC"), conf.Fsync, "false"),
 		"blob_cache_default":  cmp.Or(os.Getenv("OVNFS_BLOB_CACHE"), conf.BlobCache, defaultBlobCache.String()),
 		"atime_default":       cmp.Or(os.Getenv("OVNFS_ATIME"), conf.Atime, "false"),
+		"allow_other_default": cmp.Or(os.Getenv("OVNFS_ALLOW_OTHER"), conf.AllowOther, "false"),
 		"nfs_io_size_default": cmp.Or(os.Getenv("OVNFS_NFS_IO_SIZE"), conf.NFSIOSize, byteSize(defaultNFSIOSize).String()),
 		"nfs_nointr_default":  cmp.Or(os.Getenv("OVNFS_NFS_NOINTR"), conf.NFSNoIntr, "false"),
 		"nfs_xattrs_default":  cmp.Or(os.Getenv("OVNFS_NFS_XATTRS"), conf.NFSXattrs, "false"),
@@ -125,6 +126,7 @@ type serveCmd struct {
 	Fsync      bool     `help:"Spill and sync memory files on handle fsync, and sync files on NFS stable writes and COMMIT. Off, an fsync is no durability barrier." default:"${fsync_default}"`
 	BlobCache  byteSize `help:"Memory budget for small content-addressed blobs; 0 disables." default:"${blob_cache_default}"`
 	Atime      bool     `help:"Allow access time updates on the mount." default:"${atime_default}"`
+	AllowOther bool     `name:"allow-other" help:"Let other users, root included, access the Linux FUSE mount, as a root Docker daemon bind-mounting a checkout must. A daemon not running as root needs user_allow_other in /etc/fuse.conf. Other protocols ignore it." default:"${allow_other_default}"`
 	NFSIOSize  byteSize `name:"nfs-io-size" help:"NFS read/write transfer size (power of two, 4K to 1M)." default:"${nfs_io_size_default}"`
 	NFSNoIntr  bool     `name:"nfs-nointr" help:"Do not interrupt macOS NFS requests on signals. A stalled server can block indefinitely." default:"${nfs_nointr_default}"`
 	NFSXattrs  bool     `name:"nfs-xattrs" help:"Keep the ._ files macOS NFS clients store extended attributes in; by default the daemon stores none and attributes last only in the client's cache." default:"${nfs_xattrs_default}" negatable:""`
@@ -313,7 +315,7 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	port := 0
 	release := func(force bool) error { return unmount(mount, force) }
 	if proto == "fuse" || proto == "winfsp" {
-		srv, mountErr := mountInProcess(proto, e, mount, cmd.Atime)
+		srv, mountErr := mountInProcess(proto, e, mount, ovnfuse.Options{Atime: cmd.Atime, AllowOther: cmd.AllowOther})
 		if mountErr != nil {
 			return mountErr
 		}
@@ -554,8 +556,8 @@ type inProcessMount interface {
 	Wait()
 }
 
-// mountInProcess mounts e at mount through FUSE or WinFsp; atime applies to FUSE.
-func mountInProcess(proto string, e *export.Export, mount string, atime bool) (inProcessMount, error) {
+// mountInProcess mounts e at mount through FUSE or WinFsp; opts apply to FUSE.
+func mountInProcess(proto string, e *export.Export, mount string, opts ovnfuse.Options) (inProcessMount, error) {
 	if proto == "winfsp" {
 		if err := makeMountPoint(mount); err != nil {
 			return nil, fmt.Errorf("mount directory: %w", err)
@@ -566,7 +568,7 @@ func mountInProcess(proto string, e *export.Export, mount string, atime bool) (i
 		}
 		return srv, nil
 	}
-	srv, err := ovnfuse.Mount(e, mount, ovnfuse.Options{Atime: atime})
+	srv, err := ovnfuse.Mount(e, mount, opts)
 	if err != nil {
 		return nil, fmt.Errorf("mount: %w", err)
 	}

@@ -53,6 +53,14 @@ default it is mounted `noatime`, since the macOS NFS client otherwise sends a
 SETATTR for every exec of a checkout binary. A restart applies the setting to
 the existing mount; macOS NFS uses [mount reconciliation](platforms.md#nfs).
 
+On Linux FUSE, `serve --allow-other` (`OVNFS_ALLOW_OTHER=1`, user key
+`allow_other: true`) mounts with `allow_other`, so users other than the
+daemon's, root included, can use the mount, as a root Docker daemon
+bind-mounting a checkout must; see [FUSE](platforms.md#fuse). Off by default.
+A daemon not running as root needs an uncommented `user_allow_other` line in
+`/etc/fuse.conf`, and fails to mount without one. NFS, SMB and WinFsp mounts
+ignore it. The FUSE mount is remade on every start, so a restart applies it.
+
 `serve --idle-exit DUR` (`OVNFS_IDLE_EXIT`, default `10m`) unmounts and
 exits a daemon that has had no checkouts and no admin connection for that
 long, as a daemon auto-started for a test or under a scratch `HOME` ends up;
@@ -278,6 +286,7 @@ env:
 | `fsync` | boolean | user file only: spill and sync files on fsync, NFS stable writes and COMMIT |
 | `blob_cache` | size | user file only: memory budget for content-addressed blobs (default 16M) |
 | `atime` | boolean | user file only: allow access time updates |
+| `allow_other` | boolean | user file only: let other users, root included, access a Linux FUSE mount (default false) |
 | `nfs_io_size` | size | user file only: NFS transfer size, power of two from 4K to 1M (default 128K; 0 uses default) |
 | `nfs_nointr` | boolean | user file only: disable signal interruption on macOS NFS (default false) |
 | `nfs_xattrs` | boolean | user file only: keep the `._` files macOS NFS clients store extended attributes in (default false) |
@@ -316,7 +325,7 @@ git_hooks: false
 For each setting, the explicit `serve` flag wins over its environment variable,
 which wins over the user file, which wins over the built-in default. The
 environment variables are `OVNFS_MEMORY`, `OVNFS_FSYNC`, `OVNFS_BLOB_CACHE`,
-`OVNFS_ATIME`, `OVNFS_NFS_IO_SIZE`, `OVNFS_NFS_NOINTR`, `OVNFS_NFS_XATTRS`,
+`OVNFS_ATIME`, `OVNFS_ALLOW_OTHER`, `OVNFS_NFS_IO_SIZE`, `OVNFS_NFS_NOINTR`, `OVNFS_NFS_XATTRS`,
 `OVNFS_GIT_REMOTES`, `OVNFS_GIT_HOOKS` and `OVNFS_IDLE_EXIT`;
 `proto` has no environment variable.
 Serve settings take effect the next time the daemon starts.
@@ -339,7 +348,7 @@ ovnfs config edit --global
 
 The keys are `rules`, `cache.ROOT.rebuild`, `cache.ROOT.key`, `env.image`,
 `env.setup` and the daemon settings `state`, `mount`, `proto`, `memory`,
-`fsync`, `blob_cache`, `atime`, `nfs_io_size`, `nfs_nointr`, `nfs_xattrs`,
+`fsync`, `blob_cache`, `atime`, `allow_other`, `nfs_io_size`, `nfs_nointr`, `nfs_xattrs`,
 `git_remotes`, `git_hooks` and `local`.
 A cache root may hold dots (`cache.web/.next.key`) and matches its entry
 however it is spelled (`cache.web/dist.rebuild` finds `./web/dist`).

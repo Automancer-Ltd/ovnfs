@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/stencil-hq/ovnfs/export"
 	"golang.org/x/sys/unix"
 )
+
+// fuseConf is where fusermount reads whether unprivileged mounts may use allow_other.
+const fuseConf = "/etc/fuse.conf"
 
 // Server is an active FUSE mount of the export root.
 type Server struct {
@@ -26,6 +30,11 @@ type Server struct {
 // mount. It mounts through fusermount3 (or fusermount), so it needs no root
 // where the distribution allows unprivileged FUSE mounts.
 func Mount(e *export.Export, mountpoint string, opts Options) (*Server, error) {
+	if opts.AllowOther && os.Geteuid() != 0 {
+		if err := checkUserAllowOther(fuseConf); err != nil {
+			return nil, err
+		}
+	}
 	if err := detachDead(mountpoint); err != nil {
 		return nil, err
 	}
@@ -137,3 +146,19 @@ func (s *Server) Invalidate(checkout string, paths, trees []string) {
 
 // Wait blocks until the mount is gone, by Unmount or an external umount.
 func (s *Server) Wait() { s.srv.Wait() }
+
+// checkUserAllowOther fails unless the fuse.conf at path has an uncommented
+// user_allow_other line, without which fusermount refuses allow_other to a
+// user other than root with an error that does not say how to fix it.
+func checkUserAllowOther(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("fuse: allow_other: %w", err)
+	}
+	for line := range strings.Lines(string(data)) {
+		if line, _, _ = strings.Cut(line, "#"); strings.TrimSpace(line) == "user_allow_other" {
+			return nil
+		}
+	}
+	return fmt.Errorf("fuse: allow_other needs a user_allow_other line in %s when the daemon does not run as root", path)
+}

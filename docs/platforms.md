@@ -210,6 +210,25 @@ with the source's mode bits, so a checkout of another user's folder is
 writable wherever the source is readable. A root daemon reports real owners
 and gives new files to the user creating them.
 
+The mount admits only the daemon's user, root included, unless `serve
+--allow-other` is set ([configuration](configuration.md#where-the-daemon-lives)).
+A root Docker daemon needs it to bind-mount a checkout, as a `docker compose`
+dev stack does; for a daemon not running as root, enable it in
+`/etc/fuse.conf` first:
+
+```sh
+echo user_allow_other | sudo tee -a /etc/fuse.conf
+ovnfs config set allow_other true
+ovnfs restart
+docker run --rm --user "$(id -u):$(id -g)" -v "$(ovnfs new --name t):/src" alpine ls /src
+```
+
+`default_permissions` stays on, so the kernel still checks mode bits against
+the owner the daemon reports: its own uid. A container process running as that
+uid (`--user`, or images with `USER 1000`) reads and writes the checkout as the
+owner; other uids get what the mode bits give others. It is for trusted dev
+containers, not a sandbox.
+
 ## SMB
 
 `serve --proto smb` serves the `ovnfs` share, to guests on macOS and Linux and
