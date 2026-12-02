@@ -56,9 +56,12 @@ func detachedCommand(exe, state string, args ...string) *exec.Cmd {
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = state
 	// Do not let omp's bash session claim the detached process as a leftover
-	// when the session ends.
+	// when the session ends. Its touch settings likewise belong only to the
+	// invoking command, not to the daemon or its children.
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(entry string) bool {
-		return strings.HasPrefix(entry, "OMP_BASH_SESSION=")
+		const touchPrefix = "PI_TOUCH_"
+		return strings.HasPrefix(entry, "OMP_BASH_SESSION=") ||
+			len(entry) >= len(touchPrefix) && strings.EqualFold(entry[:len(touchPrefix)], touchPrefix)
 	})
 	cmd.Stdin = nil // exec connects a nil Stdin to the null device
 	cmd.SysProcAttr = detachedProcess()

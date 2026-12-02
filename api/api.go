@@ -26,11 +26,21 @@ var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob"
 // "glob.git_markers" (GlobArgs.GitMarkers), "land.rebase" (LandArgs.Rebase),
 // "land.skip_dirty" (LandArgs.SkipDirty), "new.session" (NewArgs.Session),
 // "fork.session" (ForkArgs.Session), "rm.if_id" (RmArgs.IfID),
-// "rm.if_touched" (RmArgs.IfTouched) and "drop.if_unused" (DropArgs.IfUnused,
-// with Snapshot.DependentCheckouts and Snapshot.DependentSnapshots in ls).
+// "rm.if_touched" (RmArgs.IfTouched), "drop.if_unused" (DropArgs.IfUnused,
+// with Snapshot.DependentCheckouts and Snapshot.DependentSnapshots in ls),
+// and "touch.route" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch).
 var Features = []string{"new.base", "diff.binary", "ls.select", "rm.sticky_snapshots", "prune.sticky_snapshots", "stop.keep_mount",
 	"pull.folder", "apply.atomic", "rm.keep_commits", "diff.paths", "diff.stat", "new.base_checkout", "glob.git_markers", "land.rebase",
-	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused"}
+	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchRoute}
+
+// FeatureTouchRoute advertises routed pre-write notifications to the local omp daemon.
+const FeatureTouchRoute = "touch.route"
+
+// TouchRoute carries the local omp daemon's endpoint and the invoking step's ID.
+type TouchRoute struct {
+	Socket string `json:"socket"`
+	ID     string `json:"id"`
+}
 
 // CheckoutID identifies one checkout instance, regardless of its name.
 type CheckoutID string
@@ -273,7 +283,8 @@ type ApplyArgs struct {
 	// Atomic writes nothing unless a first pass finds that every path merges
 	// without a conflict; otherwise the reply lists the conflicts with Refused
 	// set. It cannot be combined with Branch.
-	Atomic bool `json:"atomic,omitempty"`
+	Atomic bool        `json:"atomic,omitempty"`
+	Touch  *TouchRoute `json:"touch,omitempty"`
 }
 
 // Conflict is a path apply or pull could not settle: left untouched, or with
@@ -323,7 +334,8 @@ type LandArgs struct {
 	// SkipDirty lands the commits although the checkout holds uncommitted
 	// source changes, leaving them there. Changes on the commits' own paths,
 	// which land would merge along, and a replay's are still refused.
-	SkipDirty bool `json:"skip_dirty,omitempty"`
+	SkipDirty bool        `json:"skip_dirty,omitempty"`
+	Touch     *TouchRoute `json:"touch,omitempty"`
 }
 
 // LandReply reports the files land merged as ApplyReply does, with Branch
@@ -421,9 +433,10 @@ type AttachReply struct {
 // checkout's base for the paths it brought in: diff lists and apply merges
 // only what the checkout changed beyond them.
 type PullArgs struct {
-	Checkout string `json:"checkout"`
-	From     string `json:"from,omitempty"` // host passed to attach; optional with one attachment
-	DryRun   bool   `json:"dry_run,omitempty"`
+	Checkout string      `json:"checkout"`
+	From     string      `json:"from,omitempty"` // host passed to attach; optional with one attachment
+	DryRun   bool        `json:"dry_run,omitempty"`
+	Touch    *TouchRoute `json:"touch,omitempty"`
 }
 
 // PullReply reports the changes merged into the local checkout: ApplyReply's

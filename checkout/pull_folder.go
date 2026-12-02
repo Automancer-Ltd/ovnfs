@@ -106,6 +106,8 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 	}
 	root := h.base.view.Meta().Dir
 	reply = api.PullReply{Folder: root, Source: filepath.Join(r.config.Mount, args.Checkout), Applied: []api.Change{}, Merged: []string{}, Conflicts: []api.Conflict{}}
+	touch := newTouchLog(ctx, args.Touch)
+	defer touch.close()
 	s := sides{ours: "in the checkout", theirs: "in the source folder",
 		labels: git.Labels{Ours: "checkout " + h.meta.Name, Base: "base", Theirs: "folder"}}
 	// held is the folder as the checkout last took it, which tells the paths
@@ -130,6 +132,7 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 		}
 		base := against[c.Path]
 		o, reason, out := skipped, "", incoming
+		var before overlayPreimage
 		switch _, wasMarked := bases.marked[c.Path]; {
 		case wasMarked && regular(theirs) && hasMarkers(incoming):
 			o, reason = unresolved, "conflict markers are not resolved yet in the source folder"
@@ -137,13 +140,14 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 			// The folder holds what an apply left there: nothing new to merge.
 		default:
 			blob := func(f store.File) ([]byte, error) { return h.base.view.Content(c.Path, f.ID) }
-			if o, reason, out, err = mergeOverlay(h, c.Path, base, theirs, incoming, blob, s); err != nil {
+			if o, reason, out, before, err = mergeOverlay(h, c.Path, base, theirs, incoming, blob, s); err != nil {
 				return fail(err)
 			}
 		}
 		if settled := o != conflict && o != unresolved; settled && !args.DryRun {
 			if o != skipped {
 				placed = append(placed, c.Path)
+				touch.preimage(reply.Source, c.Path, before)
 				if err := placeOverlay(h.fs, c.Path, theirs, out); err != nil {
 					return fail(err)
 				}

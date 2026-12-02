@@ -629,7 +629,11 @@ type applyCmd struct {
 }
 
 func (cmd *applyCmd) Run(c *cli) error {
-	a := api.ApplyArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Branch: cmd.Branch, Atomic: cmd.Atomic}
+	touch, err := c.touchRoute(!cmd.DryRun && cmd.Branch == "")
+	if err != nil {
+		return err
+	}
+	a := api.ApplyArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Branch: cmd.Branch, Atomic: cmd.Atomic, Touch: touch}
 	r, err := call[api.ApplyReply](c, "apply", a)
 	if err != nil {
 		return c.predates(err, a.Atomic, "apply.atomic", "apply --atomic")
@@ -655,7 +659,11 @@ type landCmd struct {
 }
 
 func (cmd *landCmd) Run(c *cli) error {
-	a := api.LandArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Markers: cmd.Markers, Rebase: cmd.Rebase, SkipDirty: cmd.SkipDirty}
+	touch, err := c.touchRoute(!cmd.DryRun)
+	if err != nil {
+		return err
+	}
+	a := api.LandArgs{Checkout: cmd.Checkout, DryRun: cmd.DryRun, Markers: cmd.Markers, Rebase: cmd.Rebase, SkipDirty: cmd.SkipDirty, Touch: touch}
 	r, err := call[api.LandReply](c, "land", a)
 	if err != nil {
 		err = c.predates(c.predates(err, true, "land", "land"), a.Rebase, "land.rebase", "land --rebase")
@@ -736,7 +744,11 @@ type pullCmd struct {
 }
 
 func (cmd *pullCmd) Run(c *cli) error {
-	a := api.PullArgs{Checkout: cmd.Checkout, From: cmd.From, DryRun: cmd.DryRun}
+	touch, err := c.touchRoute(!cmd.DryRun)
+	if err != nil {
+		return err
+	}
+	a := api.PullArgs{Checkout: cmd.Checkout, From: cmd.From, DryRun: cmd.DryRun, Touch: touch}
 	r, err := call[api.PullReply](c, "pull", a)
 	if err != nil {
 		return c.predates(err, a.From == "", "pull.folder", "pulling from the folder")
@@ -839,19 +851,37 @@ func printMerged(r api.ApplyReply, index bool) {
 // session, to that session's id.
 const sessionEnv = "PI_SESSION_ID"
 
-// session is the agent session a create records (api.NewArgs.Session): the
-// one sessionEnv names, or "" without it or when the running daemon predates
-// feature, the create's field, since a daemon refuses fields it does not know.
+// session is the agent session a create records, if the daemon supports it.
 func (c *cli) session(feature string) (string, error) {
-	session := os.Getenv(sessionEnv)
-	if session == "" {
+	return c.featureEnv(feature, sessionEnv)
+}
+
+func (c *cli) touchRoute(writes bool) (*api.TouchRoute, error) {
+	if !writes {
+		return nil, nil
+	}
+	id := os.Getenv("PI_TOUCH_ID")
+	if id == "" {
+		return nil, nil
+	}
+	socket, err := c.featureEnv(api.FeatureTouchRoute, "PI_TOUCH_SOCK")
+	if err != nil || socket == "" {
+		return nil, err
+	}
+	return &api.TouchRoute{Socket: socket, ID: id}, nil
+}
+
+// featureEnv only forwards optional fields the daemon advertised in its hello.
+func (c *cli) featureEnv(feature, key string) (string, error) {
+	value := os.Getenv(key)
+	if value == "" {
 		return "", nil
 	}
 	client, err := c.client()
 	if err != nil || !slices.Contains(client.Welcome().Features, feature) {
 		return "", err
 	}
-	return session, nil
+	return value, nil
 }
 
 // predates explains a daemon failure that only its age accounts for: when

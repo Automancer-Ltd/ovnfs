@@ -146,6 +146,8 @@ func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.Pu
 		return api.PullReply{}, nil, failure("invalid", "pull needs the local checkout that was attached to another machine")
 	}
 	reply = api.PullReply{Snapshot: pulled.Snapshot, Source: filepath.Join(r.config.Mount, args.Checkout), Applied: []api.Change{}, Merged: []string{}, Conflicts: []api.Conflict{}}
+	touch := newTouchLog(ctx, args.Touch)
+	defer touch.close()
 	s := sides{ours: "in the local checkout", theirs: "remotely",
 		labels: git.Labels{Ours: "local", Base: "base", Theirs: strings.TrimSpace("remote " + pulled.Snapshot.Checkout)}}
 	// The remote reports only paths it changed since the attached tree; of
@@ -170,12 +172,13 @@ func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.Pu
 		}
 		seen[c.Path] = true
 		base, theirs := against[c.Path], pulled.Files[c.Path]
-		o, reason, data, err := mergeOverlay(h, c.Path, base, theirs, pulled.Data[theirs.ID], blob, s)
+		o, reason, data, before, err := mergeOverlay(h, c.Path, base, theirs, pulled.Data[theirs.ID], blob, s)
 		if err != nil {
 			return api.PullReply{}, placed, coded(fmt.Errorf("%s: %w", c.Path, err))
 		}
 		if !args.DryRun && (o == applied || o == merged || o == marked) {
 			placed = append(placed, c.Path)
+			touch.preimage(reply.Source, c.Path, before)
 			if err := placeOverlay(h.fs, c.Path, theirs, data); err != nil {
 				return api.PullReply{}, placed, coded(fmt.Errorf("%s: %w", c.Path, err))
 			}
@@ -198,8 +201,8 @@ func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.Pu
 // base, merges as text with one it changed too, and is otherwise a conflict,
 // as is a path a file or directory of the checkout stands in the way of. It
 // writes nothing: the caller places out for an applied, merged or marked
-// path. blob reads the content of base.
-func mergeOverlay(h *checkoutRecord, p string, base, theirs store.File, data []byte, blob func(store.File) ([]byte, error), s sides) (o outcome, reason string, out []byte, err error) {
+// path, using before for touch notifications. blob reads the content of base.
+func mergeOverlay(h *checkoutRecord, p string, base, theirs store.File, data []byte, blob func(store.File) ([]byte, error), s sides) (o outcome, reason string, out []byte, before overlayPreimage, err error) {
 	fs := h.fs
 	// A parent file or symlink must not redirect an incoming path outside the checkout.
 	d := ""
@@ -208,34 +211,35 @@ func mergeOverlay(h *checkoutRecord, p string, base, theirs store.File, data []b
 		d = path.Join(d, component)
 		info, err := fs.Lstat(d)
 		if err == nil && !info.IsDir() {
-			return conflict, "parent is not a directory " + s.ours, nil, nil
+			return conflict, "parent is not a directory " + s.ours, nil, before, nil
 		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return 0, "", nil, err
+			return 0, "", nil, before, err
 		}
 	}
 	ours, current, isDir, err := overlayLeaf(fs, p)
 	if err != nil {
-		return 0, "", nil, err
+		return 0, "", nil, before, err
 	}
+	before = overlayPreimage{file: ours, data: current}
 	if clean := lfsCleanData(h.base.view, p, ours, current); clean == base {
 		ours = clean // the checkout still shows the object of the base's LFS pointer
 	}
 	switch {
 	case isDir:
-		return conflict, "is a directory " + s.ours, nil, nil
+		return conflict, "is a directory " + s.ours, nil, before, nil
 	case ours == theirs:
-		return skipped, "", nil, nil
+		return skipped, "", nil, before, nil
 	case ours == base && ours.ID == theirs.ID:
 		// Only the mode changed: keep the bytes the checkout shows, an LFS
 		// object where the other side holds its pointer.
-		return applied, "", current, nil
+		return applied, "", current, before, nil
 	case ours == base:
-		return applied, "", data, nil
+		return applied, "", data, before, nil
 	}
 	why, text := s.conflict(base, ours, theirs)
 	if !text {
-		return conflict, why, nil, nil
+		return conflict, why, nil, before, nil
 	}
 	var baseData []byte
 	switch {
@@ -246,10 +250,10 @@ func mergeOverlay(h *checkoutRecord, p string, base, theirs store.File, data []b
 		baseData, err = blob(base)
 	}
 	if err != nil {
-		return 0, "", nil, err
+		return 0, "", nil, before, err
 	}
 	out, o, reason = mergeText(s.labels, current, baseData, data, why)
-	return o, reason, out, nil
+	return o, reason, out, before, nil
 }
 
 // overlayLeaf reads only the local paths a pull needs to compare.

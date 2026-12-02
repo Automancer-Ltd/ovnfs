@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,11 +20,13 @@ import (
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "serve" {
 		if value, ok := os.LookupEnv("OMP_BASH_SESSION_TEST"); ok {
-			if _, inherited := os.LookupEnv("OMP_BASH_SESSION"); inherited {
-				fmt.Fprintln(os.Stderr, "serve inherited OMP_BASH_SESSION")
-			} else {
-				fmt.Fprintln(os.Stderr, value)
+			for _, entry := range os.Environ() {
+				if strings.HasPrefix(entry, "OMP_BASH_SESSION=") || strings.HasPrefix(strings.ToUpper(entry), "PI_TOUCH_") {
+					fmt.Fprintln(os.Stderr, "serve inherited an omp session variable")
+					os.Exit(3)
+				}
 			}
+			fmt.Fprintln(os.Stderr, value)
 		}
 		os.Exit(3)
 	}
@@ -74,6 +77,8 @@ func TestAutoStartDetachesFromBashSession(t *testing.T) {
 	const diagnostic = "test serve diagnostic from an inherited variable"
 	t.Setenv("OMP_BASH_SESSION", marker)
 	t.Setenv("OMP_BASH_SESSION_TEST", diagnostic)
+	t.Setenv("PI_TOUCH_SOCK", marker)
+	t.Setenv("PI_TOUCH_ID", marker)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c := &cli{ctx: ctx, state: state, mount: filepath.Join(state, "mnt"), autostart: true}
@@ -86,6 +91,97 @@ func TestAutoStartDetachesFromBashSession(t *testing.T) {
 	}
 	if got := os.Getenv("OMP_BASH_SESSION"); got != marker {
 		t.Fatalf("auto-start changed the parent session marker to %q", got)
+	}
+	if got := os.Getenv("PI_TOUCH_SOCK"); got != marker {
+		t.Fatalf("auto-start changed the parent touch socket to %q", got)
+	}
+	if got := os.Getenv("PI_TOUCH_ID"); got != marker {
+		t.Fatalf("auto-start changed the parent touch ID to %q", got)
+	}
+}
+
+// mergeRequest captures the actual JSON sent by the CLI after a real admin hello.
+type mergeRequest func(string, json.RawMessage) (any, error)
+
+func (f mergeRequest) Call(_ context.Context, op string, args json.RawMessage) (any, error) {
+	return f(op, args)
+}
+
+func TestMergeTouchRouteNegotiation(t *testing.T) {
+	const sock, id = "/tmp/omp-touch-peer", "opaque-step-id"
+	for _, tc := range []struct {
+		name, op string
+		run      func(*cli) error
+		sock, id string
+		legacy   bool
+		want     bool
+	}{
+		{name: "apply", op: "apply", run: (&applyCmd{Checkout: "c", Atomic: true}).Run, sock: sock, id: id, want: true},
+		{name: "land", op: "land", run: (&landCmd{Checkout: "c"}).Run, sock: sock, id: id, want: true},
+		{name: "pull folder", op: "pull", run: (&pullCmd{Checkout: "c"}).Run, sock: sock, id: id, want: true},
+		{name: "pull remote", op: "pull", run: (&pullCmd{Checkout: "c", From: "host"}).Run, sock: sock, id: id, want: true},
+		{name: "older daemon", op: "apply", run: (&applyCmd{Checkout: "c"}).Run, sock: sock, id: id, legacy: true},
+		{name: "no socket", op: "land", run: (&landCmd{Checkout: "c"}).Run, id: id},
+		{name: "no route ID", op: "pull", run: (&pullCmd{Checkout: "c"}).Run, sock: sock},
+		{name: "branch only", op: "apply", run: (&applyCmd{Checkout: "c", Branch: "topic"}).Run, sock: sock, id: id},
+		{name: "dry apply", op: "apply", run: (&applyCmd{Checkout: "c", DryRun: true}).Run, sock: sock, id: id},
+		{name: "dry land", op: "land", run: (&landCmd{Checkout: "c", DryRun: true}).Run, sock: sock, id: id},
+		{name: "dry pull", op: "pull", run: (&pullCmd{Checkout: "c", DryRun: true}).Run, sock: sock, id: id},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PI_TOUCH_SOCK", tc.sock)
+			t.Setenv("PI_TOUCH_ID", tc.id)
+			// Keep the actual local admin socket under the Unix path limit, as above.
+			state, err := os.MkdirTemp("", "ovnfs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(state) })
+			l, err := admin.Listen(socketPath(state))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			server := admin.NewServer()
+			welcome := admin.Welcome{Version: 5, Ops: api.Ops, Features: api.Features}
+			if tc.legacy {
+				welcome.Features = []string{"touch_sock"}
+			}
+			server.Ready(welcome, mergeRequest(func(op string, args json.RawMessage) (any, error) {
+				if op != tc.op {
+					return nil, fmt.Errorf("operation = %q, want %q", op, tc.op)
+				}
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(args, &fields); err != nil {
+					return nil, err
+				}
+				if _, ok := fields["touch_sock"]; ok {
+					return nil, fmt.Errorf("unexpected legacy touch_sock in %s", args)
+				}
+				raw, ok := fields["touch"]
+				if ok != tc.want {
+					return nil, fmt.Errorf("touch present = %t, want %t in %s", ok, tc.want, args)
+				}
+				if ok {
+					var route map[string]string
+					if err := json.Unmarshal(raw, &route); err != nil {
+						return nil, err
+					}
+					if len(route) != 2 || route["socket"] != sock || route["id"] != id {
+						return nil, fmt.Errorf("unexpected touch route %s", raw)
+					}
+				}
+				return struct{}{}, nil
+			}), nil)
+			go server.Serve(l)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			c := &cli{ctx: ctx, state: state, json: true}
+			defer c.close()
+			if err := tc.run(c); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

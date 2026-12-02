@@ -543,7 +543,7 @@ func (r *Registry) Apply(ctx context.Context, args api.ApplyArgs) (api.ApplyRepl
 	}
 	defer release()
 	if args.Branch == "" {
-		return r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: args.Atomic})
+		return r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: args.Atomic, touch: args.Touch})
 	}
 	if args.Atomic {
 		return api.ApplyReply{}, failure("invalid", "--atomic applies to files; --branch moves commits and writes none")
@@ -603,12 +603,15 @@ type mergeOptions struct {
 	// atomic writes nothing unless a first pass finds no conflict.
 	atomic bool
 	land   *landFiles
+	touch  *api.TouchRoute
 }
 
 // mergeFiles merges h into its folder with both merge locks held. For land,
 // Git defines the paths being integrated, not the checkout's open-time diff.
 func (r *Registry) mergeFiles(ctx context.Context, h *checkoutRecord, o mergeOptions) (reply api.ApplyReply, err error) {
 	root := h.base.view.Meta().Dir
+	touch := newTouchLog(ctx, o.touch)
+	defer touch.close()
 	snap, err := r.Snap(ctx, api.SnapArgs{Checkout: h.meta.Name, Label: "apply", Wait: !o.dryRun})
 	if err != nil {
 		return api.ApplyReply{}, err
@@ -681,7 +684,7 @@ func (r *Registry) mergeFiles(ctx context.Context, h *checkoutRecord, o mergeOpt
 			}
 			o, reason := unresolved, "conflict markers from a pull are not resolved in the checkout"
 			if err == nil && !held {
-				o, reason, err = r.applyOne(h, root, c.Path, from[c.Path], to[c.Path], baseRead, theirRead, s, dry, allowMarkers)
+				o, reason, err = r.applyOne(h, root, c.Path, from[c.Path], to[c.Path], baseRead, theirRead, s, dry, allowMarkers, &touch)
 			}
 			if err != nil {
 				return api.ApplyReply{}, coded(fmt.Errorf("%s: %w", c.Path, err))
@@ -740,7 +743,7 @@ func (r *Registry) holdsPullMarkers(h *checkoutRecord, bases folderBases, p stri
 
 // applyOne brings one path of the folder to the checkout's version when that is safe,
 // writing conflict markers where both sides changed the same lines of a text file.
-func (r *Registry) applyOne(h *checkoutRecord, root, p string, base, theirs store.File, baseRead, theirRead func(string, store.OID) ([]byte, error), s sides, dry, allowMarkers bool) (outcome, string, error) {
+func (r *Registry) applyOne(h *checkoutRecord, root, p string, base, theirs store.File, baseRead, theirRead func(string, store.OID) ([]byte, error), s sides, dry, allowMarkers bool, touch *touchLog) (outcome, string, error) {
 	dst := filepath.Join(root, filepath.FromSlash(p))
 	ours, isDir, err := leafAt(dst)
 	if err != nil {
@@ -759,7 +762,7 @@ func (r *Registry) applyOne(h *checkoutRecord, root, p string, base, theirs stor
 		if dry {
 			return applied, "", nil
 		}
-		return applied, "", r.place(h, dst, p, theirs, theirRead)
+		return applied, "", r.place(h, dst, p, theirs, theirRead, touch)
 	}
 	why, text := s.conflict(base, ours, theirs)
 	if !text {
@@ -786,7 +789,7 @@ func (r *Registry) applyOne(h *checkoutRecord, root, p string, base, theirs stor
 	if dry || (o != merged && o != marked) {
 		return o, reason, nil
 	}
-	return o, reason, writeAtomic(dst, func(tmp string) error { return os.WriteFile(tmp, result, modeOf(theirs)) })
+	return o, reason, writeAtomic(dst, touch, func(tmp string) error { return os.WriteFile(tmp, result, modeOf(theirs)) })
 }
 
 // hasMarkersAt reports whether the folder file name holds conflict markers; anything but a regular file holds none.
@@ -827,8 +830,9 @@ func leafAt(name string) (store.File, bool, error) {
 }
 
 // place writes the checkout's version of a path into the folder, or deletes it.
-func (r *Registry) place(h *checkoutRecord, dst, p string, f store.File, read func(string, store.OID) ([]byte, error)) error {
+func (r *Registry) place(h *checkoutRecord, dst, p string, f store.File, read func(string, store.OID) ([]byte, error), touch *touchLog) error {
 	if f.ID == "" {
+		touch.path(dst)
 		err := os.Remove(dst)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -839,7 +843,7 @@ func (r *Registry) place(h *checkoutRecord, dst, p string, f store.File, read fu
 		return err
 	}
 	st := h.base.view.Store()
-	return writeAtomic(dst, func(tmp string) error {
+	return writeAtomic(dst, touch, func(tmp string) error {
 		switch {
 		case f.Mode == store.ModeSymlink:
 			target, err := read(p, f.ID)
@@ -872,13 +876,14 @@ func modeOf(f store.File) os.FileMode {
 // writeAtomic creates content at a temporary name beside dst and renames it over dst
 // with [hostfile.Rename], which replaces dst even when it is read-only or, on
 // Windows, held open by a process that shares delete access.
-func writeAtomic(dst string, write func(tmp string) error) error {
+func writeAtomic(dst string, touch *touchLog, write func(tmp string) error) error {
 	tmp := filepath.Join(filepath.Dir(dst), ".ovnfs-apply-"+filepath.Base(dst))
 	_ = os.Remove(tmp)
 	if err := write(tmp); err != nil {
 		os.Remove(tmp)
 		return err
 	}
+	touch.path(dst)
 	if err := hostfile.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
 		return err
