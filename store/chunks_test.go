@@ -41,7 +41,7 @@ func packedBytes(t *testing.T, s *Store) int64 {
 
 func copyOnly(t *testing.T, s *Store, path string) {
 	t.Helper()
-	in, _, dev, err := openRegular(path)
+	in, _, dev, err := OpenRegular(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +261,7 @@ func TestLargeReflinkRemainsLoose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in, _, dev, err := openRegular(path)
+	in, _, dev, err := OpenRegular(path)
 	if err != nil {
 		t.Fatal(err)
 	}

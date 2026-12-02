@@ -77,6 +77,8 @@ func (r *Registry) MergePull(ctx context.Context, args api.PullArgs, from store.
 	if err != nil {
 		return api.PullReply{}, err
 	}
+	changes := newChangeLog(args.Touch, !args.DryRun)
+	defer changes.flush(ctx)
 	defer resume()
 	if err := checkContext(ctx); err != nil {
 		return api.PullReply{}, err
@@ -108,7 +110,7 @@ func (r *Registry) MergePull(ctx context.Context, args api.PullArgs, from store.
 	if err != nil {
 		return api.PullReply{}, coded(err)
 	}
-	reply, placed, err := r.mergePull(ctx, h, args, pulled, bases)
+	reply, placed, err := r.mergePull(ctx, h, args, pulled, bases, changes)
 	if len(placed) != 0 {
 		r.invalidate(args.Checkout, placed, nil)
 	}
@@ -131,7 +133,7 @@ func (r *Registry) MergePull(ctx context.Context, args api.PullArgs, from store.
 // mergePull is MergePull under the checkout's freeze lock, advancing bases as
 // it goes; it also returns the paths it wrote, which the caller invalidates
 // once the locks are released.
-func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.PullArgs, pulled peer.Pulled, bases map[string]store.File) (reply api.PullReply, placed []string, err error) {
+func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.PullArgs, pulled peer.Pulled, bases map[string]store.File, changes *changeLog) (reply api.PullReply, placed []string, err error) {
 	h.freeze.Lock()
 	defer h.freeze.Unlock()
 	r.mu.RLock()
@@ -146,8 +148,6 @@ func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.Pu
 		return api.PullReply{}, nil, failure("invalid", "pull needs the local checkout that was attached to another machine")
 	}
 	reply = api.PullReply{Snapshot: pulled.Snapshot, Source: filepath.Join(r.config.Mount, args.Checkout), Applied: []api.Change{}, Merged: []string{}, Conflicts: []api.Conflict{}}
-	touch := newTouchLog(ctx, args.Touch)
-	defer touch.close()
 	s := sides{ours: "in the local checkout", theirs: "remotely",
 		labels: git.Labels{Ours: "local", Base: "base", Theirs: strings.TrimSpace("remote " + pulled.Snapshot.Checkout)}}
 	// The remote reports only paths it changed since the attached tree; of
@@ -178,8 +178,7 @@ func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.Pu
 		}
 		if !args.DryRun && (o == applied || o == merged || o == marked) {
 			placed = append(placed, c.Path)
-			touch.preimage(reply.Source, c.Path, before)
-			if err := placeOverlay(h.fs, c.Path, theirs, data); err != nil {
+			if err := changes.placeAndRecordOverlay(h.fs, reply.Source, c.Path, before, leafBytes{theirs, data}); err != nil {
 				return api.PullReply{}, placed, coded(fmt.Errorf("%s: %w", c.Path, err))
 			}
 		}
@@ -202,7 +201,7 @@ func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.Pu
 // as is a path a file or directory of the checkout stands in the way of. It
 // writes nothing: the caller places out for an applied, merged or marked
 // path, using before for touch notifications. blob reads the content of base.
-func mergeOverlay(h *checkoutRecord, p string, base, theirs store.File, data []byte, blob func(store.File) ([]byte, error), s sides) (o outcome, reason string, out []byte, before overlayPreimage, err error) {
+func mergeOverlay(h *checkoutRecord, p string, base, theirs store.File, data []byte, blob func(store.File) ([]byte, error), s sides) (o outcome, reason string, out []byte, before leafBytes, err error) {
 	fs := h.fs
 	// A parent file or symlink must not redirect an incoming path outside the checkout.
 	d := ""
@@ -221,7 +220,7 @@ func mergeOverlay(h *checkoutRecord, p string, base, theirs store.File, data []b
 	if err != nil {
 		return 0, "", nil, before, err
 	}
-	before = overlayPreimage{file: ours, data: current}
+	before = leafBytes{file: ours, data: current}
 	if clean := lfsCleanData(h.base.view, p, ours, current); clean == base {
 		ours = clean // the checkout still shows the object of the base's LFS pointer
 	}

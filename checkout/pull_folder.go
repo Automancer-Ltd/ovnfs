@@ -34,6 +34,8 @@ func (r *Registry) PullFolder(ctx context.Context, args api.PullArgs) (api.PullR
 	if err != nil {
 		return api.PullReply{}, err
 	}
+	changes := newChangeLog(args.Touch, !args.DryRun)
+	defer changes.flush(ctx)
 	defer resume()
 	if err := checkContext(ctx); err != nil {
 		return api.PullReply{}, err
@@ -71,7 +73,7 @@ func (r *Registry) PullFolder(ctx context.Context, args api.PullArgs) (api.PullR
 	if err != nil {
 		return api.PullReply{}, coded(err)
 	}
-	reply, placed, err := r.pullFolder(ctx, h, args, capture, now.Files, bases)
+	reply, placed, err := r.pullFolder(ctx, h, args, capture, now.Files, bases, changes)
 	if len(placed) != 0 {
 		r.invalidate(args.Checkout, placed, nil)
 	}
@@ -93,7 +95,7 @@ func (r *Registry) PullFolder(ctx context.Context, args api.PullArgs) (api.PullR
 // the folder's leaves, into h over capture, those of its base, advancing bases
 // as it goes. It returns the paths it wrote, which the caller invalidates once
 // the locks are released.
-func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.PullArgs, capture, now map[string]store.File, bases folderBases) (reply api.PullReply, placed []string, err error) {
+func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.PullArgs, capture, now map[string]store.File, bases folderBases, changes *changeLog) (reply api.PullReply, placed []string, err error) {
 	h.freeze.Lock()
 	defer h.freeze.Unlock()
 	r.mu.RLock()
@@ -106,8 +108,6 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 	}
 	root := h.base.view.Meta().Dir
 	reply = api.PullReply{Folder: root, Source: filepath.Join(r.config.Mount, args.Checkout), Applied: []api.Change{}, Merged: []string{}, Conflicts: []api.Conflict{}}
-	touch := newTouchLog(ctx, args.Touch)
-	defer touch.close()
 	s := sides{ours: "in the checkout", theirs: "in the source folder",
 		labels: git.Labels{Ours: "checkout " + h.meta.Name, Base: "base", Theirs: "folder"}}
 	// held is the folder as the checkout last took it, which tells the paths
@@ -132,7 +132,7 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 		}
 		base := against[c.Path]
 		o, reason, out := skipped, "", incoming
-		var before overlayPreimage
+		var before leafBytes
 		switch _, wasMarked := bases.marked[c.Path]; {
 		case wasMarked && regular(theirs) && hasMarkers(incoming):
 			o, reason = unresolved, "conflict markers are not resolved yet in the source folder"
@@ -147,8 +147,7 @@ func (r *Registry) pullFolder(ctx context.Context, h *checkoutRecord, args api.P
 		if settled := o != conflict && o != unresolved; settled && !args.DryRun {
 			if o != skipped {
 				placed = append(placed, c.Path)
-				touch.preimage(reply.Source, c.Path, before)
-				if err := placeOverlay(h.fs, c.Path, theirs, out); err != nil {
+				if err := changes.placeAndRecordOverlay(h.fs, reply.Source, c.Path, before, leafBytes{theirs, out}); err != nil {
 					return fail(err)
 				}
 			}

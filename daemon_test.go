@@ -107,7 +107,7 @@ func (f mergeRequest) Call(_ context.Context, op string, args json.RawMessage) (
 	return f(op, args)
 }
 
-func TestMergeTouchRouteNegotiation(t *testing.T) {
+func TestMergeTouchSpliceNegotiation(t *testing.T) {
 	const sock, id = "/tmp/omp-touch-peer", "opaque-step-id"
 	for _, tc := range []struct {
 		name, op string
@@ -123,6 +123,7 @@ func TestMergeTouchRouteNegotiation(t *testing.T) {
 		{name: "older daemon", op: "apply", run: (&applyCmd{Checkout: "c"}).Run, sock: sock, id: id, legacy: true},
 		{name: "no socket", op: "land", run: (&landCmd{Checkout: "c"}).Run, id: id},
 		{name: "no route ID", op: "pull", run: (&pullCmd{Checkout: "c"}).Run, sock: sock},
+		{name: "invalid route ID", op: "pull", run: (&pullCmd{Checkout: "c"}).Run, sock: sock, id: "local/step"},
 		{name: "branch only", op: "apply", run: (&applyCmd{Checkout: "c", Branch: "topic"}).Run, sock: sock, id: id},
 		{name: "dry apply", op: "apply", run: (&applyCmd{Checkout: "c", DryRun: true}).Run, sock: sock, id: id},
 		{name: "dry land", op: "land", run: (&landCmd{Checkout: "c", DryRun: true}).Run, sock: sock, id: id},
@@ -145,7 +146,7 @@ func TestMergeTouchRouteNegotiation(t *testing.T) {
 			server := admin.NewServer()
 			welcome := admin.Welcome{Version: 5, Ops: api.Ops, Features: api.Features}
 			if tc.legacy {
-				welcome.Features = []string{"touch_sock"}
+				welcome.Features = []string{"touch.route", "touch_sock"}
 			}
 			server.Ready(welcome, mergeRequest(func(op string, args json.RawMessage) (any, error) {
 				if op != tc.op {

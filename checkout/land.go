@@ -30,6 +30,8 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 	if err != nil {
 		return api.LandReply{}, err
 	}
+	changes := newChangeLog(args.Touch, !args.DryRun)
+	defer changes.flush(ctx)
 	defer resume()
 	h, err := r.lookupCheckout(args.Checkout)
 	if err != nil {
@@ -169,7 +171,7 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 			return api.LandReply{}, codedTransfer(err)
 		}
 	}
-	files, err := r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, land: &plan, touch: args.Touch})
+	files, err := r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: !args.Markers, land: &plan, changes: changes})
 	if err != nil {
 		return api.LandReply{}, err
 	}

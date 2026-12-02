@@ -7,10 +7,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// openRegular opens path only if it is a regular file, opening a reparse
+// OpenRegular opens path only if it is a regular file, opening a reparse
 // point itself rather than its target so a swapped-in link is refused. It
 // returns the file's size and volume serial from one handle query.
-func openRegular(path string) (*os.File, int64, uint64, error) {
+func OpenRegular(path string) (*os.File, int64, uint64, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, 0, 0, err

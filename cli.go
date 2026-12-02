@@ -861,10 +861,10 @@ func (c *cli) touchRoute(writes bool) (*api.TouchRoute, error) {
 		return nil, nil
 	}
 	id := os.Getenv("PI_TOUCH_ID")
-	if id == "" {
+	if !api.ValidTouchID(id) {
 		return nil, nil
 	}
-	socket, err := c.featureEnv(api.FeatureTouchRoute, "PI_TOUCH_SOCK")
+	socket, err := c.featureEnv(api.FeatureTouchSplice, "PI_TOUCH_SOCK")
 	if err != nil || socket == "" {
 		return nil, err
 	}

@@ -328,7 +328,7 @@ func testPutFileConcurrentRewrite(t *testing.T, copied bool) {
 		t.Fatal(err)
 	}
 	if copied {
-		f, _, dev, err := openRegular(p)
+		f, _, dev, err := OpenRegular(p)
 		if err != nil {
 			t.Fatal(err)
 		}

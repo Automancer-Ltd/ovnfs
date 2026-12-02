@@ -154,7 +154,7 @@ func (s *Store) PutFileLike(path string, like OID) (OID, int64, error) {
 	if size, err := s.Size(like); err != nil || size > deltaMax {
 		return s.PutFile(path)
 	}
-	in, size, dev, err := openRegular(path)
+	in, size, dev, err := OpenRegular(path)
 	if err != nil {
 		return "", 0, fmt.Errorf("store %s: %w", path, err)
 	}

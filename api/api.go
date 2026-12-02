@@ -28,13 +28,27 @@ var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob"
 // "fork.session" (ForkArgs.Session), "rm.if_id" (RmArgs.IfID),
 // "rm.if_touched" (RmArgs.IfTouched), "drop.if_unused" (DropArgs.IfUnused,
 // with Snapshot.DependentCheckouts and Snapshot.DependentSnapshots in ls),
-// and "touch.route" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch).
+// and "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch).
 var Features = []string{"new.base", "diff.binary", "ls.select", "rm.sticky_snapshots", "prune.sticky_snapshots", "stop.keep_mount",
 	"pull.folder", "apply.atomic", "rm.keep_commits", "diff.paths", "diff.stat", "new.base_checkout", "glob.git_markers", "land.rebase",
-	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchRoute}
+	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice}
 
-// FeatureTouchRoute advertises routed pre-write notifications to the local omp daemon.
-const FeatureTouchRoute = "touch.route"
+// FeatureTouchSplice advertises binary post-merge splice batches to the local omp daemon.
+const FeatureTouchSplice = "touch.splice"
+
+// ValidTouchID reports whether id can be routed in a binary touch frame.
+func ValidTouchID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
 
 // TouchRoute carries the local omp daemon's endpoint and the invoking step's ID.
 type TouchRoute struct {

@@ -223,7 +223,7 @@ func HashBytes(kind string, data []byte) OID {
 // HashFile computes the blob id of a regular file's content by streaming it (no store write).
 // It fails rather than return a torn id if the file's length changes while it is read.
 func HashFile(path string) (OID, int64, error) {
-	f, size, _, err := openRegular(path)
+	f, size, _, err := OpenRegular(path)
 	if err != nil {
 		return "", 0, fmt.Errorf("hash %s: %w", path, err)
 	}
@@ -489,7 +489,7 @@ func (s *Store) PutFile(path string) (OID, int64, error) {
 // putFile preserves chunked history when chunks is true, even if a new source
 // happens to support reflinks; ordinary PutFile keeps its clone fast path.
 func (s *Store) putFile(path string, chunks bool) (OID, int64, error) {
-	in, size, dev, err := openRegular(path)
+	in, size, dev, err := OpenRegular(path)
 	if err != nil {
 		return "", 0, fmt.Errorf("store %s: %w", path, err)
 	}

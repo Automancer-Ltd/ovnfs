@@ -529,6 +529,8 @@ func (r *Registry) Apply(ctx context.Context, args api.ApplyArgs) (api.ApplyRepl
 	if err != nil {
 		return api.ApplyReply{}, err
 	}
+	changes := newChangeLog(args.Touch, !args.DryRun && args.Branch == "")
+	defer changes.flush(ctx)
 	defer resume()
 	h, err := r.lookupCheckout(args.Checkout)
 	if err != nil {
@@ -543,7 +545,7 @@ func (r *Registry) Apply(ctx context.Context, args api.ApplyArgs) (api.ApplyRepl
 	}
 	defer release()
 	if args.Branch == "" {
-		return r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: args.Atomic, touch: args.Touch})
+		return r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: args.Atomic, changes: changes})
 	}
 	if args.Atomic {
 		return api.ApplyReply{}, failure("invalid", "--atomic applies to files; --branch moves commits and writes none")
@@ -601,17 +603,15 @@ func (r *Registry) lockFolderMerge(ctx context.Context, h *checkoutRecord) (func
 type mergeOptions struct {
 	dryRun bool
 	// atomic writes nothing unless a first pass finds no conflict.
-	atomic bool
-	land   *landFiles
-	touch  *api.TouchRoute
+	atomic  bool
+	land    *landFiles
+	changes *changeLog
 }
 
 // mergeFiles merges h into its folder with both merge locks held. For land,
 // Git defines the paths being integrated, not the checkout's open-time diff.
 func (r *Registry) mergeFiles(ctx context.Context, h *checkoutRecord, o mergeOptions) (reply api.ApplyReply, err error) {
 	root := h.base.view.Meta().Dir
-	touch := newTouchLog(ctx, o.touch)
-	defer touch.close()
 	snap, err := r.Snap(ctx, api.SnapArgs{Checkout: h.meta.Name, Label: "apply", Wait: !o.dryRun})
 	if err != nil {
 		return api.ApplyReply{}, err
@@ -682,15 +682,15 @@ func (r *Registry) mergeFiles(ctx context.Context, h *checkoutRecord, o mergeOpt
 			if o.land == nil || !o.land.replayed {
 				held, err = r.holdsPullMarkers(h, bases, c.Path, to[c.Path])
 			}
-			o, reason := unresolved, "conflict markers from a pull are not resolved in the checkout"
+			result, reason := unresolved, "conflict markers from a pull are not resolved in the checkout"
 			if err == nil && !held {
-				o, reason, err = r.applyOne(h, root, c.Path, from[c.Path], to[c.Path], baseRead, theirRead, s, dry, allowMarkers, &touch)
+				result, reason, err = r.applyOne(h, root, c.Path, from[c.Path], to[c.Path], baseRead, theirRead, s, dry, allowMarkers, o.changes)
 			}
 			if err != nil {
 				return api.ApplyReply{}, coded(fmt.Errorf("%s: %w", c.Path, err))
 			}
-			report(&reply, c, o, reason)
-			bases.afterApply(c.Path, to[c.Path], o)
+			report(&reply, c, result, reason)
+			bases.afterApply(c.Path, to[c.Path], result)
 		}
 		err := reportPending(&reply, bases.marked, seen, func(p string) (bool, error) {
 			if o.land != nil && !o.land.includes(p) {
@@ -743,7 +743,7 @@ func (r *Registry) holdsPullMarkers(h *checkoutRecord, bases folderBases, p stri
 
 // applyOne brings one path of the folder to the checkout's version when that is safe,
 // writing conflict markers where both sides changed the same lines of a text file.
-func (r *Registry) applyOne(h *checkoutRecord, root, p string, base, theirs store.File, baseRead, theirRead func(string, store.OID) ([]byte, error), s sides, dry, allowMarkers bool, touch *touchLog) (outcome, string, error) {
+func (r *Registry) applyOne(h *checkoutRecord, root, p string, base, theirs store.File, baseRead, theirRead func(string, store.OID) ([]byte, error), s sides, dry, allowMarkers bool, changes *changeLog) (outcome, string, error) {
 	dst := filepath.Join(root, filepath.FromSlash(p))
 	ours, isDir, err := leafAt(dst)
 	if err != nil {
@@ -755,14 +755,11 @@ func (r *Registry) applyOne(h *checkoutRecord, root, p string, base, theirs stor
 	if ours == theirs {
 		return skipped, "", nil
 	}
-	if clean := lfsCleanHost(h.base.view, p, ours, dst); clean == base {
-		ours = clean // the folder still holds the object of the base's LFS pointer
-	}
-	if ours == base {
+	if ours == base || lfsCleanHost(h.base.view, p, ours, dst) == base {
 		if dry {
 			return applied, "", nil
 		}
-		return applied, "", r.place(h, dst, p, theirs, theirRead, touch)
+		return applied, "", r.place(h, dst, p, ours, theirs, theirRead, changes)
 	}
 	why, text := s.conflict(base, ours, theirs)
 	if !text {
@@ -789,7 +786,11 @@ func (r *Registry) applyOne(h *checkoutRecord, root, p string, base, theirs stor
 	if dry || (o != merged && o != marked) {
 		return o, reason, nil
 	}
-	return o, reason, writeAtomic(dst, touch, func(tmp string) error { return os.WriteFile(tmp, result, modeOf(theirs)) })
+	err = writeAtomic(dst, func(tmp string) error { return os.WriteFile(tmp, result, modeOf(theirs)) })
+	if err == nil {
+		changes.record(dst, leafBytes{ours, current}, leafBytes{theirs, result})
+	}
+	return o, reason, err
 }
 
 // hasMarkersAt reports whether the folder file name holds conflict markers; anything but a regular file holds none.
@@ -830,12 +831,19 @@ func leafAt(name string) (store.File, bool, error) {
 }
 
 // place writes the checkout's version of a path into the folder, or deletes it.
-func (r *Registry) place(h *checkoutRecord, dst, p string, f store.File, read func(string, store.OID) ([]byte, error), touch *touchLog) error {
+func (r *Registry) place(h *checkoutRecord, dst, p string, ours, f store.File, read func(string, store.OID) ([]byte, error), changes *changeLog) error {
+	var before, after []byte
+	track := changes.tracks(ours, f)
+	if track && ours.ID != "" {
+		before, track = readChangeText(dst)
+	}
 	if f.ID == "" {
-		touch.path(dst)
 		err := os.Remove(dst)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
+		}
+		if err == nil && track {
+			changes.append(dst, leafBytes{ours, before}, leafBytes{})
 		}
 		return err
 	}
@@ -843,7 +851,7 @@ func (r *Registry) place(h *checkoutRecord, dst, p string, f store.File, read fu
 		return err
 	}
 	st := h.base.view.Store()
-	return writeAtomic(dst, touch, func(tmp string) error {
+	err := writeAtomic(dst, func(tmp string) error {
 		switch {
 		case f.Mode == store.ModeSymlink:
 			target, err := read(p, f.ID)
@@ -852,7 +860,13 @@ func (r *Registry) place(h *checkoutRecord, dst, p string, f store.File, read fu
 			}
 			return os.Symlink(string(target), tmp)
 		case st.Has(f.ID) && !h.base.view.LFSLeaf(p, f.ID):
-			return st.CloneBlob(f.ID, tmp, modeOf(f))
+			if err := st.CloneBlob(f.ID, tmp, modeOf(f)); err != nil {
+				return err
+			}
+			if track {
+				after, track = readChangeText(tmp)
+			}
+			return nil
 		default:
 			// An LFS leaf's work-tree bytes are its object, even where the
 			// store holds the pointer blob too.
@@ -860,9 +874,16 @@ func (r *Registry) place(h *checkoutRecord, dst, p string, f store.File, read fu
 			if err != nil {
 				return err
 			}
+			if track {
+				after, track = data, changeText(data)
+			}
 			return os.WriteFile(tmp, data, modeOf(f))
 		}
 	})
+	if err == nil && track {
+		changes.append(dst, leafBytes{ours, before}, leafBytes{f, after})
+	}
+	return err
 }
 
 // modeOf maps a blob leaf to its permission bits.
@@ -876,14 +897,13 @@ func modeOf(f store.File) os.FileMode {
 // writeAtomic creates content at a temporary name beside dst and renames it over dst
 // with [hostfile.Rename], which replaces dst even when it is read-only or, on
 // Windows, held open by a process that shares delete access.
-func writeAtomic(dst string, touch *touchLog, write func(tmp string) error) error {
+func writeAtomic(dst string, write func(tmp string) error) error {
 	tmp := filepath.Join(filepath.Dir(dst), ".ovnfs-apply-"+filepath.Base(dst))
 	_ = os.Remove(tmp)
 	if err := write(tmp); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	touch.path(dst)
 	if err := hostfile.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
 		return err

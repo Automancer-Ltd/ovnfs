@@ -7,9 +7,9 @@ import (
 	"os"
 )
 
-// openRegular opens path and checks it is a regular file; these platforms have no
+// OpenRegular opens path and checks it is a regular file; these platforms have no
 // no-follow open. It returns the file's size; the device is unknown here (0).
-func openRegular(path string) (*os.File, int64, uint64, error) {
+func OpenRegular(path string) (*os.File, int64, uint64, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, 0, 0, err

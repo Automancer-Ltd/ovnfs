@@ -4,9 +4,8 @@ package checkout
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,11 +13,15 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stencil-hq/ovnfs/api"
+	"github.com/stencil-hq/ovnfs/peer"
+	"github.com/stencil-hq/ovnfs/store"
 )
 
 func touchPeer(t *testing.T) *net.UnixListener {
@@ -36,8 +39,6 @@ func touchPeer(t *testing.T) *net.UnixListener {
 	t.Cleanup(func() { l.Close() })
 	return l
 }
-
-const testTouchID = "opaque-step-route"
 
 func testTouchRoute(l *net.UnixListener) *api.TouchRoute {
 	return &api.TouchRoute{Socket: l.Addr().String(), ID: testTouchID}
@@ -64,8 +65,7 @@ type touchBefore struct {
 	absent bool
 }
 
-// runTouchPeer handles one connection, so a client that redials instead of
-// reusing the channel cannot deliver the remaining notifications.
+// runTouchPeer handles exactly one connection for the RPC.
 func runTouchPeer(t *testing.T, l *net.UnixListener, serve func(*bufio.Reader, io.Writer) error) func() {
 	t.Helper()
 	done := make(chan error, 1)
@@ -91,76 +91,87 @@ func runTouchPeer(t *testing.T, l *net.UnixListener, serve func(*bufio.Reader, i
 	}
 }
 
-type receivedTouch struct {
-	ID     string          `json:"id"`
-	Path   string          `json:"path"`
-	Before json.RawMessage `json:"before"`
-}
-
-func readTouch(r *bufio.Reader) (receivedTouch, error) {
-	var frame receivedTouch
-	line, err := r.ReadBytes('\n')
-	if err != nil {
-		if err == io.EOF && len(line) != 0 {
-			return frame, fmt.Errorf("unterminated touch frame: %q", line)
-		}
-		return frame, err
-	}
-	if err := json.Unmarshal(line, &frame); err != nil {
-		return frame, err
-	}
-	if frame.ID != testTouchID || !filepath.IsAbs(frame.Path) {
-		return frame, fmt.Errorf("invalid touch route or path: %+v", frame)
-	}
-	return frame, nil
-}
-
-// For an omitted preimage, recordTouches snapshots the host path before ACK.
-// For a supplied preimage it never reads the mount.
-func recordTouches(t *testing.T, l *net.UnixListener, preimages bool) func(string, map[string]touchBefore) {
+// Reconstruct the prior bytes using the collector-visible contents at receipt,
+// not a snapshot from around the write. One ACK covers all records. The reader
+// must be able to enter the checkout and see a pull's invalidation before ACK.
+func recordChanges(t *testing.T, l *net.UnixListener, f *fixture, checkout string, pull bool) func(string, map[string]touchBefore) {
 	t.Helper()
+	h, err := f.reg.lookupCheckout(checkout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var barriers atomic.Int32
+	f.reg.SetWriteBarrier(func(context.Context) (func(), error) {
+		barriers.Add(1)
+		return func() { barriers.Add(-1) }, nil
+	})
+	prior := len(f.invalidations())
+	current := func(name string) ([]byte, error) {
+		if !pull {
+			return os.ReadFile(name)
+		}
+		p, err := filepath.Rel(filepath.Join(f.mount, checkout), name)
+		if err != nil {
+			return nil, err
+		}
+		p = filepath.ToSlash(p)
+		if !slices.ContainsFunc(f.invalidations()[prior:], func(i invalidation) bool {
+			return i.checkout == checkout && slices.Contains(i.paths, p)
+		}) {
+			return nil, fmt.Errorf("path %s not invalidated before Changes frame", p)
+		}
+		var session Session
+		if err := f.reg.Enter(checkout, &session); err != nil {
+			return nil, err
+		}
+		defer session.Done()
+		file, err := session.FS.Open(p)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		return io.ReadAll(file)
+	}
 	got := map[string]touchBefore{}
 	finish := runTouchPeer(t, l, func(r *bufio.Reader, w io.Writer) error {
-		for {
-			frame, err := readTouch(r)
-			if err == io.EOF {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			var data []byte
-			var absent bool
-			if preimages {
-				if string(frame.Before) == "null" {
-					absent = true
-				} else {
-					var content string
-					if err := json.Unmarshal(frame.Before, &content); err != nil {
-						return fmt.Errorf("invalid preimage for %s: %w", frame.Path, err)
-					}
-					if data, err = base64.StdEncoding.DecodeString(content); err != nil {
-						return err
-					}
-				}
-			} else {
-				if frame.Before != nil {
-					return fmt.Errorf("host notification supplied a preimage for %s", frame.Path)
-				}
-				data, err = os.ReadFile(frame.Path)
-				absent = errors.Is(err, os.ErrNotExist)
-				if err != nil && !absent {
-					return err
-				}
-			}
-			if _, duplicate := got[frame.Path]; duplicate {
-				return fmt.Errorf("duplicate notification for %s", frame.Path)
-			}
-			got[frame.Path] = touchBefore{data: string(data), absent: absent}
-			if _, err := w.Write([]byte{1}); err != nil {
-				return err
-			}
+		records, err := readChanges(r)
+		if err != nil {
+			return err
 		}
+		if barriers.Load() != 0 || !h.merge.TryLock() {
+			return errors.New("Changes arrived while the merge lock or write barrier was held")
+		}
+		h.merge.Unlock()
+		if !h.freeze.TryRLock() {
+			return errors.New("Changes arrived under the freeze lock")
+		}
+		h.freeze.RUnlock()
+		for _, c := range records {
+			if _, duplicate := got[c.path]; duplicate {
+				return fmt.Errorf("duplicate splice for %s", c.path)
+			}
+			data, err := current(c.path)
+			if c.flags == 2 {
+				if !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("file %s not deleted at receipt (%v)", c.path, err)
+				}
+			} else if err != nil {
+				return err
+			}
+			if uint64(c.prefix)+uint64(len(c.newMid))+uint64(c.suffix) != uint64(len(data)) ||
+				!bytes.Equal(data[c.prefix:uint32(len(data))-c.suffix], c.newMid) {
+				return fmt.Errorf("new middle does not fit %s at receipt", c.path)
+			}
+			before := string(data[:c.prefix]) + string(c.oldMid) + string(data[uint32(len(data))-c.suffix:])
+			got[c.path] = touchBefore{data: before, absent: c.flags == 1}
+		}
+		if _, err := w.Write([]byte{1}); err != nil {
+			return err
+		}
+		if _, err := r.ReadByte(); err != io.EOF {
+			return fmt.Errorf("expected exactly one Changes frame, read error %v", err)
+		}
+		return nil
 	})
 	return func(root string, relative map[string]touchBefore) {
 		t.Helper()
@@ -170,7 +181,7 @@ func recordTouches(t *testing.T, l *net.UnixListener, preimages bool) func(strin
 			want[filepath.Join(root, p)] = before
 		}
 		if !maps.Equal(got, want) {
-			t.Fatalf("touches = %+v; want %+v", got, want)
+			t.Fatalf("reconstructed files = %+v; want %+v", got, want)
 		}
 	}
 }
@@ -178,10 +189,17 @@ func recordTouches(t *testing.T, l *net.UnixListener, preimages bool) func(strin
 func TestApplyTouchNotifications(t *testing.T) {
 	isolateGit(t)
 	f := newFixture(t)
-	dir := folder(t, map[string]string{"both.txt": "base\n", "remove.txt": "gone\n", "same.txt": "old\n"})
+	split := strings.Repeat("x", 8191) + "é before"
+	dir := folder(t, map[string]string{
+		"both.txt": "base\n", "remove.txt": "gone\n", "same.txt": "old\n",
+		"split.txt": split, "old-binary.txt": strings.Repeat("a", 9000) + "\x00", "new-binary.txt": "text",
+	})
 	f.newCheckout(dir, "c")
 	f.put("c", "both.txt", "checkout\n")
 	f.put("c", "new.txt", "new\n")
+	f.put("c", "split.txt", strings.Repeat("x", 8191)+"ê after")
+	f.put("c", "old-binary.txt", "now text")
+	f.put("c", "new-binary.txt", "not text\xff")
 	f.put("c", "same.txt", "same\n")
 	f.remove("c", "remove.txt")
 	write(t, filepath.Join(dir, "both.txt"), "folder\n")
@@ -200,14 +218,32 @@ func TestApplyTouchNotifications(t *testing.T) {
 	}
 	noTouchConnection(t, l)
 	args.Atomic = false
-	check := recordTouches(t, l, false)
+	check := recordChanges(t, l, f, "c", false)
 	r, err := f.reg.Apply(ctx, args)
 	if err != nil || len(r.Conflicts) != 1 || !r.Conflicts[0].Markers {
 		t.Fatalf("apply = %+v, %v", r, err)
 	}
 	check(r.Source, map[string]touchBefore{
 		"both.txt": {data: "folder\n"}, "new.txt": {absent: true}, "remove.txt": {data: "gone\n"},
+		"split.txt": {data: split},
 	})
+}
+
+func TestApplyTouchPartialWrite(t *testing.T) {
+	f := newFixture(t)
+	dir := folder(t, map[string]string{"a.txt": "old", "z.txt": "old"})
+	checkout := f.newCheckout(dir, "c").Checkout
+	f.put("c", "a.txt", "new")
+	f.put("c", "z.txt", "new")
+	// The first rename succeeds, but a non-empty directory occupies the
+	// second temporary destination, making its replacement fail.
+	write(t, filepath.Join(dir, ".ovnfs-apply-z.txt", "entry"), "occupied")
+	l := touchPeer(t)
+	check := recordChanges(t, l, f, "c", false)
+	if _, err := f.reg.Apply(t.Context(), api.ApplyArgs{Checkout: "c", Touch: testTouchRoute(l)}); err == nil {
+		t.Fatal("expected second placement to fail")
+	}
+	check(checkout.Source, map[string]touchBefore{"a.txt": {data: "old"}})
 }
 
 func TestLandTouchNotifications(t *testing.T) {
@@ -232,7 +268,7 @@ func TestLandTouchNotifications(t *testing.T) {
 	}
 	noTouchConnection(t, l)
 	write(t, filepath.Join(f.dir, "a.txt"), "one\ntwo\nthree\n")
-	check := recordTouches(t, l, false)
+	check := recordChanges(t, l, f.fixture, "work", false)
 	r, err := f.reg.Land(ctx, args)
 	if err != nil || r.Commit != tip || r.Refused {
 		t.Fatalf("land = %+v, %v", r, err)
@@ -242,11 +278,13 @@ func TestLandTouchNotifications(t *testing.T) {
 	})
 }
 
-func TestPullFolderTouchPreimages(t *testing.T) {
+func TestPullFolderTouchSplices(t *testing.T) {
 	isolateGit(t)
 	f := newFixture(t)
 	dir := folder(t, map[string]string{
-		"both.txt": "base\n", "binary.txt": "before\x00", "empty.txt": "", "gone.txt": "before\n",
+		"both.txt": "base\n", "binary.txt": strings.Repeat("x", 8192) + "\x00", "empty.txt": "", "gone.txt": "before\n",
+		"new-binary.txt": "plain\n", "ill-formed.txt": "old\xff", "new-ill-formed.txt": "text",
+		"splice.txt": "first\néabcZZ1last", "new-large.txt": "small",
 		"large.txt": strings.Repeat("x", 4<<20+1), "same.txt": "before\n",
 	})
 	link := filepath.Join(dir, "link.txt")
@@ -264,6 +302,11 @@ func TestPullFolderTouchPreimages(t *testing.T) {
 	for _, p := range []string{"added.txt", "binary.txt", "both.txt", "empty.txt", "large.txt", "link.txt", "same.txt"} {
 		write(t, filepath.Join(dir, p), "same\n")
 	}
+	write(t, filepath.Join(dir, "new-binary.txt"), strings.Repeat("x", 8192)+"\x00")
+	write(t, filepath.Join(dir, "ill-formed.txt"), "text")
+	write(t, filepath.Join(dir, "new-ill-formed.txt"), "new\xff")
+	write(t, filepath.Join(dir, "new-large.txt"), strings.Repeat("x", (4<<20)+1))
+	write(t, filepath.Join(dir, "splice.txt"), "first\nêbZZ123last")
 	l := touchPeer(t)
 	args := api.PullArgs{Checkout: "c", Touch: testTouchRoute(l), DryRun: true}
 	ctx := context.Background()
@@ -272,22 +315,23 @@ func TestPullFolderTouchPreimages(t *testing.T) {
 	}
 	noTouchConnection(t, l)
 	args.DryRun = false
-	check := recordTouches(t, l, true)
+	check := recordChanges(t, l, f, "c", true)
 	r, err := f.reg.PullFolder(ctx, args)
 	if err != nil || len(r.Conflicts) != 1 || !r.Conflicts[0].Markers {
 		t.Fatalf("pull = %+v, %v", r, err)
 	}
 	check(r.Source, map[string]touchBefore{
 		"added.txt": {absent: true}, "both.txt": {data: "checkout\n"}, "empty.txt": {}, "gone.txt": {data: "before\n"},
+		"splice.txt": {data: "first\néabcZZ1last"},
 	})
 	for _, p := range []string{"binary.txt", "large.txt", "link.txt"} {
 		if got := f.read("c", p); got != "same\n" {
-			t.Errorf("unsupported preimage kept %s from being pulled (result: %d bytes)", p, len(got))
+			t.Errorf("untrackable change kept %s from being pulled (result: %d bytes)", p, len(got))
 		}
 	}
 }
 
-func TestRemotePullTouchPreimages(t *testing.T) {
+func TestRemotePullTouchSplices(t *testing.T) {
 	isolateGit(t)
 	src, dst := newFixture(t), newFixture(t)
 	dir := folder(t, map[string]string{"both.txt": "base\n", "direct.txt": "before\n", "empty.txt": ""})
@@ -304,7 +348,7 @@ func TestRemotePullTouchPreimages(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := touchPeer(t)
-	check := recordTouches(t, l, true)
+	check := recordChanges(t, l, src, "app", true)
 	r, err := src.reg.MergePull(ctx, api.PullArgs{Checkout: "app", Touch: testTouchRoute(l)}, offer.Tree, pulled)
 	if err != nil || len(r.Conflicts) != 1 || !r.Conflicts[0].Markers {
 		t.Fatalf("remote pull = %+v, %v", r, err)
@@ -312,6 +356,110 @@ func TestRemotePullTouchPreimages(t *testing.T) {
 	check(filepath.Join(src.mount, "app"), map[string]touchBefore{
 		"added.txt": {absent: true}, "both.txt": {data: "local\n"}, "direct.txt": {data: "before\n"}, "empty.txt": {},
 	})
+}
+
+func TestPullFolderTouchFailedOverlay(t *testing.T) {
+	f := newFixture(t)
+	dir := folder(t, map[string]string{"a.txt": "first before", "z.txt": "second before"})
+	f.newCheckout(dir, "c")
+	f.put("c", "z.txt", "second before")
+	h, err := f.reg.lookupCheckout("c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The overlay still owns z.txt in memory. A directory obstructs its
+	// spill when the incoming write exceeds the fixture's 1 MiB file limit.
+	// O_TRUNC has already emptied the file, but none of the binary payload
+	// reached it. This actual (empty text) postimage must still be reported.
+	block := filepath.Join(h.fs.Upper(), "z.txt")
+	if err := os.Mkdir(block, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(block)
+	write(t, filepath.Join(dir, "a.txt"), "first after")
+	write(t, filepath.Join(dir, "z.txt"), strings.Repeat("\x00", (1<<20)+1))
+	l := touchPeer(t)
+	check := recordChanges(t, l, f, "c", true)
+	if _, err := f.reg.PullFolder(t.Context(), api.PullArgs{Checkout: "c", Touch: testTouchRoute(l)}); err == nil || !strings.Contains(err.Error(), "z.txt") {
+		t.Fatalf("want placement error on z.txt, got %v", err)
+	}
+	check(filepath.Join(f.mount, "c"), map[string]touchBefore{"a.txt": {data: "first before"}, "z.txt": {data: "second before"}})
+	if got := f.read("c", "z.txt"); got != "" {
+		t.Fatalf("failed write left %d bytes; want empty regular file", len(got))
+	}
+}
+
+func TestRemotePullTouchFailedSymlink(t *testing.T) {
+	f := newFixture(t)
+	dir := folder(t, map[string]string{"name": "before"})
+	f.newCheckout(dir, "c")
+	h, err := f.reg.lookupCheckout("c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The name is unlinked before its incoming symlink is created. The
+	// host refuses the NUL target, so the resulting change is a deletion.
+	old, target := []byte("before"), []byte("invalid\x00target")
+	base := store.File{Mode: store.ModeFile, ID: store.HashBytes("blob", old)}
+	link := store.File{Mode: store.ModeSymlink, ID: store.HashBytes("blob", target)}
+	pulled := peer.Pulled{
+		Base: map[string]store.File{"name": base}, Files: map[string]store.File{"name": link},
+		Data: map[store.OID][]byte{base.ID: old, link.ID: target},
+	}
+	l := touchPeer(t)
+	check := recordChanges(t, l, f, "c", true)
+	if _, err := f.reg.MergePull(t.Context(), api.PullArgs{Checkout: "c", Touch: testTouchRoute(l)}, h.base.view.Meta().Tree, pulled); err == nil || !strings.Contains(err.Error(), "name") {
+		t.Fatalf("want symlink error on name, got %v", err)
+	}
+	check(filepath.Join(f.mount, "c"), map[string]touchBefore{"name": {data: "before"}})
+}
+
+func TestTouchBoundedBatch(t *testing.T) {
+	old := leafBytes{store.File{Mode: store.ModeFile, ID: "old"}, bytes.Repeat([]byte("a"), 4<<20)}
+	next := leafBytes{store.File{Mode: store.ModeFile, ID: "new"}, bytes.Repeat([]byte("b"), 4<<20)}
+	// Both files are right at the inclusive text limit. Two full replacements
+	// fit the batch but not one frame. Preserve raw paths and stop on rejection.
+	first := filepath.Join(t.TempDir(), "\xff")
+	for _, tc := range []struct {
+		name string
+		ack  byte
+	}{
+		{"accepted", 1},
+		{"rejected", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := touchPeer(t)
+			changes := newChangeLog(testTouchRoute(l), true)
+			paths := []string{first, first + "2"}
+			for _, name := range paths {
+				changes.record(name, old, next)
+			}
+			finish := runTouchPeer(t, l, func(r *bufio.Reader, w io.Writer) error {
+				for _, path := range paths {
+					records, err := readChanges(r)
+					if err != nil {
+						return err
+					}
+					if len(records) != 1 || records[0].path != path || records[0].flags != 0 ||
+						!bytes.Equal(records[0].oldMid, old.data) || !bytes.Equal(records[0].newMid, next.data) {
+						return fmt.Errorf("incomplete or misordered edit for %q", path)
+					}
+					if _, err := w.Write([]byte{tc.ack}); err != nil {
+						return err
+					}
+					if tc.ack == 0 {
+						break
+					}
+				}
+				if _, err := r.ReadByte(); err != io.EOF {
+					return fmt.Errorf("expected end of batch, read error %v", err)
+				}
+				return nil
+			})
+			changes.flush(t.Context())
+			finish()
+		})
+	}
 }
 
 func TestTouchPeerFailureDoesNotStopMerge(t *testing.T) {
@@ -337,12 +485,12 @@ func TestTouchPeerFailureDoesNotStopMerge(t *testing.T) {
 				}
 			} else {
 				finish := runTouchPeer(t, l, func(r *bufio.Reader, w io.Writer) error {
-					frame, err := readTouch(r)
+					changes, err := readChanges(r)
 					if err != nil {
 						return err
 					}
-					if filepath.Base(frame.Path) != "a.txt" || frame.Before != nil {
-						return fmt.Errorf("unexpected first notification: %+v", frame)
+					if len(changes) != 2 || filepath.Base(changes[0].path) != "a.txt" || filepath.Base(changes[1].path) != "b.txt" {
+						return fmt.Errorf("expected both writes in one frame, got %+v", changes)
 					}
 					if tc.reject {
 						if _, err := w.Write([]byte{0}); err != nil {
