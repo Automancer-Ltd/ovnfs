@@ -49,6 +49,10 @@ const memoryIdle = 2 * time.Second
 // another. Daemons started for a test or under a scratch HOME end this way.
 const defaultIdleExit = 10 * time.Minute
 
+// defaultStalePurge is how long after an apply or land made a checkout stale
+// the daemon removes it, unless it changes first.
+const defaultStalePurge = 24 * time.Hour
+
 // byteSize is a flag holding a byte count: a number with an optional binary
 // K, M, G or T suffix ("512M", "1G", "0").
 type byteSize int64
@@ -115,6 +119,7 @@ func serveDefaults(conf manifest.Daemon) kong.Option {
 		"git_hooks_default":   cmp.Or(os.Getenv("OVNFS_GIT_HOOKS"), conf.GitHooks, "false"),
 		"local_default":       cmp.Or(os.Getenv("OVNFS_LOCAL"), conf.Local, "virtual"),
 		"idle_exit_default":   cmp.Or(os.Getenv("OVNFS_IDLE_EXIT"), defaultIdleExit.String()),
+		"stale_purge_default": cmp.Or(os.Getenv("OVNFS_STALE_PURGE"), conf.StalePurge, defaultStalePurge.String()),
 	}
 }
 
@@ -134,7 +139,8 @@ type serveCmd struct {
 	GitHooks   bool     `help:"Link each checkout's git hooks to its source repository's, so git runs the hooks a linked worktree would." default:"${git_hooks_default}" negatable:""`
 	Local      string   `name:"local" help:"How local paths are served in new checkouts: virtual (default, read from the folder until written) or frozen (clone or copy at open)." default:"${local_default}" enum:"virtual,frozen"`
 
-	IdleExit time.Duration `name:"idle-exit" help:"Unmount and exit after this long with no checkouts and no admin connection; the next client starts another daemon. 0 never exits." default:"${idle_exit_default}"`
+	IdleExit   time.Duration `name:"idle-exit" help:"Unmount and exit after this long with no checkouts and no admin connection; the next client starts another daemon. 0 never exits." default:"${idle_exit_default}"`
+	StalePurge seconds       `name:"stale-purge" help:"Remove a checkout this long after an apply or land left its folder holding all it has, unless its source files or git HEAD change first; build output does not count. 12h, 7d; 0 never removes one." default:"${stale_purge_default}"`
 	// Guard starts a guardian (startGuardian) for a macOS NFS mount; tune's
 	// trial daemons, whose mounts tune removes itself, run without one.
 	Guard bool `hidden:"" default:"true" negatable:"" help:"Restart the daemon if it exits leaving its macOS NFS mount."`
@@ -255,7 +261,7 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	}
 	defer rec.Close() // after the registry's, whose final work it records
 	reg, err := checkout.Open(checkout.Config{State: state, Mount: mount, UserHome: userHome, Node: node, Emit: hub.emit, Fetch: lk.fetch, Search: lk.search,
-		Memory: mem, BlobCache: int64(cmd.BlobCache), GitRemotes: cmd.GitRemotes, GitHooks: cmd.GitHooks, FrozenLocal: cmd.Local == "frozen", Logf: log.Printf, Stats: rec,
+		Memory: mem, BlobCache: int64(cmd.BlobCache), GitRemotes: cmd.GitRemotes, GitHooks: cmd.GitHooks, FrozenLocal: cmd.Local == "frozen", StalePurge: cmd.StalePurge.duration(), Logf: log.Printf, Stats: rec,
 		Quiesce: func(ctx context.Context) (func(), error) {
 			if s := smbServer.Load(); s != nil {
 				return s.Quiesce(ctx)

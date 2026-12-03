@@ -523,7 +523,8 @@ func head(b []byte) []byte { return b[:min(len(b), 8000)] }
 // it took then (see folderBases), so applying again brings only what changed since.
 // Applies into one folder take turns, each merging against what the last one wrote.
 // Atomic writes nothing when a path would conflict. With Branch it instead copies the
-// checkout's commits.
+// checkout's commits. An apply leaving the folder holding all the checkout has marks
+// it stale (see staleMark).
 func (r *Registry) Apply(ctx context.Context, args api.ApplyArgs) (api.ApplyReply, error) {
 	resume, err := r.Quiesce(ctx)
 	if err != nil {
@@ -544,8 +545,22 @@ func (r *Registry) Apply(ctx context.Context, args api.ApplyArgs) (api.ApplyRepl
 		return api.ApplyReply{}, err
 	}
 	defer release()
+	// Read before the checkout is, so that a change made since moves it on.
+	seen := r.touched(h)
 	if args.Branch == "" {
-		return r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: args.Atomic, changes: changes})
+		head, err := r.headOf(ctx, h)
+		if err != nil {
+			return api.ApplyReply{}, coded(err)
+		}
+		var leaves map[string]store.File
+		reply, err := r.mergeFiles(ctx, h, mergeOptions{dryRun: args.DryRun, atomic: args.Atomic, changes: changes, leaves: &leaves})
+		if err != nil || args.DryRun || len(reply.Conflicts) != 0 {
+			return reply, err
+		}
+		if reply.Purge, err = r.markStale(ctx, h, seen, leaves, head); err != nil {
+			return api.ApplyReply{}, err
+		}
+		return reply, nil
 	}
 	if args.Atomic {
 		return api.ApplyReply{}, failure("invalid", "--atomic applies to files; --branch moves commits and writes none")
@@ -554,7 +569,8 @@ func (r *Registry) Apply(ctx context.Context, args api.ApplyArgs) (api.ApplyRepl
 	if !h.meta.Git || repo == nil {
 		return api.ApplyReply{}, failure("invalid", "checkout %s has no git directory; --branch needs a repository source", h.meta.Name)
 	}
-	commit, updated, err := repo.FetchBranch(ctx, r.gitdirPath(h.meta.dir()), args.Branch, args.DryRun)
+	gitdir := r.gitdirPath(h.meta.dir())
+	commit, updated, err := repo.FetchBranch(ctx, gitdir, args.Branch, args.DryRun)
 	if conflict, ok := errors.AsType[*git.BranchConflict](err); ok {
 		advice := "choose a different branch name"
 		if !conflict.Diverged && len(conflict.Staged) == 0 {
@@ -571,6 +587,28 @@ func (r *Registry) Apply(ctx context.Context, args api.ApplyArgs) (api.ApplyRepl
 	reply := api.ApplyReply{Source: h.base.view.Meta().Dir, Applied: []api.Change{}, Merged: []string{}, Conflicts: []api.Conflict{}, Branch: args.Branch, Commit: commit}
 	for _, change := range updated {
 		reply.Applied = append(reply.Applied, api.Change{Path: change.Path, Status: change.Status})
+	}
+	if args.DryRun {
+		return reply, nil
+	}
+	// The folder holds all the checkout has once nothing uncommitted is
+	// missing from it: the commits are on the branch now.
+	private, err := git.OpenPrivate(gitdir)
+	if err != nil {
+		return api.ApplyReply{}, coded(err)
+	}
+	plan := landFiles{ctx: ctx}
+	if plan.head, err = gitLeaves(ctx, private, commit); err != nil {
+		return api.ApplyReply{}, coded(err)
+	}
+	_, left, err := r.uncommitted(h, &plan)
+	if err != nil {
+		return api.ApplyReply{}, coded(err)
+	}
+	if len(left) == 0 {
+		if reply.Purge, err = r.markStale(ctx, h, seen, plan.live, commit); err != nil {
+			return api.ApplyReply{}, err
+		}
 	}
 	return reply, nil
 }
@@ -606,6 +644,9 @@ type mergeOptions struct {
 	atomic  bool
 	land    *landFiles
 	changes *changeLog
+	// leaves, when set, receives the checkout's source leaves the merge reads:
+	// its snapshot's.
+	leaves *map[string]store.File
 }
 
 // mergeFiles merges h into its folder with both merge locks held. For land,
@@ -650,6 +691,9 @@ func (r *Registry) mergeFiles(ctx context.Context, h *checkoutRecord, o mergeOpt
 	to, err := st.Flatten(store.OID(snap.Snapshot.Tree))
 	if err != nil {
 		return api.ApplyReply{}, coded(err)
+	}
+	if o.leaves != nil {
+		*o.leaves = to
 	}
 	bases, err := r.folderBases(h)
 	if err != nil {

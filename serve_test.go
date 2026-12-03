@@ -5,13 +5,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestServeOptions(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	for _, name := range []string{"OVNFS_MEMORY", "OVNFS_BLOB_CACHE", "OVNFS_ATIME", "OVNFS_ALLOW_OTHER", "OVNFS_FSYNC", "OVNFS_NFS_IO_SIZE", "OVNFS_NFS_NOINTR", "OVNFS_NFS_XATTRS", "OVNFS_LOCAL", "OVNFS_GIT_HOOKS"} {
+	for _, name := range []string{"OVNFS_MEMORY", "OVNFS_BLOB_CACHE", "OVNFS_ATIME", "OVNFS_ALLOW_OTHER", "OVNFS_FSYNC", "OVNFS_NFS_IO_SIZE", "OVNFS_NFS_NOINTR", "OVNFS_NFS_XATTRS", "OVNFS_LOCAL", "OVNFS_GIT_HOOKS", "OVNFS_STALE_PURGE"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("OVNFS_IDLE_EXIT", "")
@@ -30,8 +31,8 @@ func TestServeOptions(t *testing.T) {
 	if err != nil || cmd.Proto != defaultProto() || cmd.Memory != 64<<20 || cmd.BlobCache != 16<<20 || cmd.Atime || cmd.AllowOther || cmd.Fsync || cmd.NFSNoIntr || cmd.NFSXattrs || cmd.GitHooks || cmd.Local != "virtual" {
 		t.Fatalf("defaults: %+v, %v", cmd, err)
 	}
-	if cmd.IdleExit != defaultIdleExit {
-		t.Fatalf("idle exit default %v", cmd.IdleExit)
+	if cmd.IdleExit != defaultIdleExit || cmd.StalePurge.duration() != defaultStalePurge {
+		t.Fatalf("idle exit default %v, stale purge default %v", cmd.IdleExit, cmd.StalePurge)
 	}
 	t.Setenv("OVNFS_IDLE_EXIT", "0")
 	if cmd, err = parse(); err != nil || cmd.IdleExit != 0 {
@@ -48,14 +49,14 @@ func TestServeOptions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeConfig("proto: smb\nmemory: 3G\nblob_cache: 128M\nfsync: true\natime: true\nallow_other: true\nnfs_nointr: true\nnfs_xattrs: true\ngit_hooks: true\nlocal: frozen\n")
+	writeConfig("proto: smb\nmemory: 3G\nblob_cache: 128M\nfsync: true\natime: true\nallow_other: true\nnfs_nointr: true\nnfs_xattrs: true\ngit_hooks: true\nlocal: frozen\nstale_purge: 7d\n")
 	cmd, err = parse()
-	if err != nil || cmd.Proto != "smb" || cmd.Memory != 3<<30 || cmd.BlobCache != 128<<20 || !cmd.Fsync || !cmd.Atime || !cmd.AllowOther || !cmd.NFSNoIntr || !cmd.NFSXattrs || !cmd.GitHooks || cmd.Local != "frozen" {
+	if err != nil || cmd.Proto != "smb" || cmd.Memory != 3<<30 || cmd.BlobCache != 128<<20 || !cmd.Fsync || !cmd.Atime || !cmd.AllowOther || !cmd.NFSNoIntr || !cmd.NFSXattrs || !cmd.GitHooks || cmd.Local != "frozen" || cmd.StalePurge.duration() != 7*24*time.Hour {
 		t.Fatalf("user config: %+v, %v", cmd, err)
 	}
-	writeConfig("proto: nfs\nmemory: 0\nblob_cache: 0\nfsync: false\natime: false\nnfs_nointr: false\n")
+	writeConfig("proto: nfs\nmemory: 0\nblob_cache: 0\nfsync: false\natime: false\nnfs_nointr: false\nstale_purge: 0\n")
 	cmd, err = parse()
-	if err != nil || cmd.Proto != "nfs" || cmd.Memory != 0 || cmd.BlobCache != 0 || cmd.Fsync || cmd.Atime || cmd.NFSNoIntr {
+	if err != nil || cmd.Proto != "nfs" || cmd.Memory != 0 || cmd.BlobCache != 0 || cmd.Fsync || cmd.Atime || cmd.NFSNoIntr || cmd.StalePurge != 0 {
 		t.Fatalf("zero user config: %+v, %v", cmd, err)
 	}
 	t.Setenv("OVNFS_MEMORY", "2G")

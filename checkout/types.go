@@ -77,6 +77,9 @@ type checkoutMeta struct {
 	// Caches names the cache snapshot of its base (base.Caches) the checkout
 	// reads cache and local roots from; "" on remote bases.
 	Caches string `json:"caches,omitempty"`
+	// Stale is set by an apply or land that left the folder holding all the
+	// checkout has (see staleMark).
+	Stale staleMark `json:"stale,omitzero"`
 }
 
 // dir names the checkout's directories below uppers and git.
@@ -169,8 +172,12 @@ type Config struct {
 	// FrozenLocal clones or copies local roots of new checkouts at open
 	// instead of forwarding reads directly to the folder.
 	FrozenLocal bool
-	// Logf reports how long Open spent on each part of the state, so a slow
-	// start names its cause; nil is silent.
+	// StalePurge is how long after an apply or land marked a checkout stale
+	// (see staleMark) the registry removes it; 0 never does.
+	StalePurge time.Duration
+	// Logf writes daemon log lines: how long Open spent on each part of the
+	// state, so a slow start names its cause, and what purgeStale did; nil is
+	// silent.
 	Logf func(format string, args ...any)
 	// Stats records what the registry's background work and each checkout's
 	// file calls cost (see package stats); nil records nothing.
@@ -255,6 +262,7 @@ type checkoutRecord struct {
 	wrote      atomic.Int64 // unix nanoseconds of the last change through the checkout's folder (see Session.Touch), raised to later git changes Registry.touched finds; 0 for none
 	caches     *base.Caches // the cache snapshot meta.Caches names; nil on remote bases and while prepared (see useCaches)
 	calls      *stats.Timer // the file calls made while registered (see Session); nil before, and without Config.Stats
+	staleSeen  time.Time    // r.mu: Touched as of the last look that found meta.Stale held (see lookStale); zero for none
 }
 
 // snapRecord retains its full stack until explicitly dropped.

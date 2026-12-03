@@ -87,6 +87,13 @@ type Checkout struct {
 	Session string     `json:"session,omitempty"` // agent session that opened it (NewArgs.Session)
 	Created time.Time  `json:"created"`
 	Touched time.Time  `json:"touched"` // last change to its files or git state; Created until then
+	// Stale is when an apply or land left the folder holding all the checkout
+	// has; zero once the daemon sees its source files or git HEAD change,
+	// whatever happens to build output and other non-source paths.
+	Stale time.Time `json:"stale,omitzero"`
+	// Purge is when the daemon removes the stale checkout unless it changes
+	// first (serve --stale-purge); zero when not stale or with purging off.
+	Purge time.Time `json:"purge,omitzero"`
 }
 
 // Snapshot is an immutable state of a checkout; Tree is its content id once hashed.
@@ -324,6 +331,9 @@ type ApplyReply struct {
 	// files into the checkout instead, so they are resolved there: it cannot
 	// for a checkout opened on a revision or with taken paths.
 	Pullable bool `json:"pullable,omitempty"`
+	// Purge is Checkout.Purge for an apply or land that made the checkout
+	// stale; zero otherwise.
+	Purge time.Time `json:"purge,omitzero"`
 }
 
 // LandArgs puts a checkout's commits on the branch checked out in its folder,

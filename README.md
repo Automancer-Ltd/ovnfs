@@ -107,7 +107,10 @@ Writes go to the checkout's own copy-on-write layer, so the folder is never
 written until you `apply`. In a git repository the checkout gets a private git
 directory: commit freely, then `land` the commits on the folder's branch,
 `apply --branch NAME` to bring them back as another branch, or
-`git fetch ovnfs/NAME` them from its git remote. In a
+`git fetch ovnfs/NAME` them from its git remote. Once an `apply` or `land`
+leaves the folder holding everything a checkout has, the daemon removes the
+checkout a day later unless its source files or HEAD change first
+(`stale_purge`). In a
 [jj](https://jj-vcs.github.io/jj/) repository each checkout is also a jj
 workspace of it. With `git_hooks` on, a checkout shares the folder's git hooks,
 so a hook written in it lands in the folder (see

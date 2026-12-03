@@ -229,6 +229,10 @@ func Open(c Config) (*Registry, error) {
 	go r.processNotices()
 	r.trash.Go(r.emptyTrash)
 	go r.coolCheckouts()
+	if c.StalePurge > 0 {
+		r.workers.Add(1)
+		go r.purgeStaleLoop()
+	}
 	// Without folder events, captures are not reused and every checkout takes
 	// its own cache snapshot (see useCaches).
 	if r.watcher, err = watch.New(r.folderChanged); err == nil {
@@ -821,7 +825,8 @@ func (r *Registry) checkoutLocked(h *checkoutRecord) api.Checkout {
 // describeLocked describes a checkout for replies, all but Dirty (see dirty).
 // The caller holds r.mu.
 func (r *Registry) describeLocked(h *checkoutRecord) api.Checkout {
-	return api.Checkout{Name: h.meta.Name, ID: api.CheckoutID(h.meta.ID), Path: filepath.Join(r.config.Mount, h.meta.Name), Source: h.source(), Base: h.meta.Base, Parent: deref(h.meta.Parent), Git: h.meta.Git, JJ: h.meta.JJ, Session: h.meta.Session, Created: h.meta.Created, Touched: r.touched(h)}
+	return api.Checkout{Name: h.meta.Name, ID: api.CheckoutID(h.meta.ID), Path: filepath.Join(r.config.Mount, h.meta.Name), Source: h.source(), Base: h.meta.Base, Parent: deref(h.meta.Parent), Git: h.meta.Git, JJ: h.meta.JJ, Session: h.meta.Session,
+		Created: h.meta.Created, Touched: r.touched(h), Stale: h.meta.Stale.At, Purge: r.purgeAt(h.meta.Stale)}
 }
 
 // dirty reports whether h's upper holds a change, for api.Checkout.Dirty. Like a
@@ -1295,6 +1300,13 @@ func (r *Registry) processNotices() {
 			r.notices = append(deferred, r.notices...)
 			r.noticeMu.Unlock()
 		}
+	}
+}
+
+// logf writes a line to the daemon log (Config.Logf), if any.
+func (r *Registry) logf(format string, args ...any) {
+	if r.config.Logf != nil {
+		r.config.Logf(format, args...)
 	}
 }
 

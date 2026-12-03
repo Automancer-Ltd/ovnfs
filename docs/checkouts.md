@@ -347,6 +347,18 @@ removed checkouts. `ls` takes the same selection flags to preview a prune in
 full. `--no-diff` alone also picks
 checkouts just opened, before their first write; add `--idle` to spare them.
 
+An `apply` or `land` that leaves the folder holding everything a checkout has
+marks the checkout stale: its changes applied without a conflict, or its
+commits landed or on a branch (`apply --branch`) with no uncommitted source
+change left behind, and no commit that only the checkout keeps. The daemon
+removes a stale checkout 24 hours later (within ten minutes of that), as `rm`
+does, unless its source files or git HEAD change first; writes to build
+output and other `cache`, `local` or `hidden` paths do not count. `apply` and
+`land` say when, and `ls` shows it as PURGE (`stale` and `purge` in
+`--json`). A change drops the mark; the next clean apply or land sets it
+again. `stale_purge` in `~/.o2/ovnfs.yml` sets the delay, and `0` turns the
+removal off (see [configuration](configuration.md#configuration-file)).
+
 ## Search: `grep` and `glob`
 
 `grep PATTERN [DIR|CHECKOUT]` searches contents; `glob PATTERN [DIR|CHECKOUT]`

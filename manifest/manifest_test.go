@@ -200,7 +200,7 @@ func TestUserDaemon(t *testing.T) {
 }
 
 func TestDaemonSettingsUserOnlyAndTypes(t *testing.T) {
-	for _, key := range []string{"proto", "memory", "fsync", "blob_cache", "atime", "allow_other", "git_hooks", "nfs_io_size", "nfs_nointr", "nfs_xattrs", "local"} {
+	for _, key := range []string{"proto", "memory", "fsync", "blob_cache", "atime", "allow_other", "git_hooks", "nfs_io_size", "nfs_nointr", "nfs_xattrs", "local", "stale_purge"} {
 		t.Run(key, func(t *testing.T) {
 			root := t.TempDir()
 			writeManifest(t, root, key+": value\n")

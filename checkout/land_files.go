@@ -28,6 +28,7 @@ type landFiles struct {
 	readLive            func(string, store.OID) ([]byte, error)
 	replayed            bool
 	worktree            string
+	live                map[string]store.File // the checkout's source leaves Registry.uncommitted compared
 }
 
 func (l *landFiles) includes(p string) bool { return l.paths[p] }
@@ -79,6 +80,7 @@ func (r *Registry) uncommitted(h *checkoutRecord, l *landFiles) (landed, left []
 	if err != nil {
 		return nil, nil, err
 	}
+	l.live = live.files
 	base, err := h.base.view.Store().Flatten(h.base.view.Meta().Tree)
 	if err != nil {
 		return nil, nil, err

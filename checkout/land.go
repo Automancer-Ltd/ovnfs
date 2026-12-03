@@ -24,7 +24,8 @@ import (
 // set), unless Markers asks for their conflict markers in the folder instead.
 // The branch moves last, once every file is merged; until then, and should
 // moving it still fail, the folder holds the merged files as uncommitted edits
-// and landing again moves it.
+// and landing again moves it. A land leaving nothing behind in the checkout
+// marks it stale (see staleMark); a replay leaves the original commits.
 func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, error) {
 	resume, err := r.Quiesce(ctx)
 	if err != nil {
@@ -53,6 +54,8 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 		return api.LandReply{}, err
 	}
 	defer release()
+	// Read before the checkout is, so that a change made since moves it on.
+	seen := r.touched(h)
 	branch, err := repo.CurrentBranch()
 	if err != nil {
 		return api.LandReply{}, coded(err)
@@ -149,8 +152,12 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 		return api.LandReply{}, failure("conflict", "checkout %s has uncommitted source changes in %s; commit them there, then land again, or `ovnfs land %s --skip-dirty` lands only its commits and leaves them in the checkout", name, pathList(left), name)
 	}
 	reply.Left = len(left)
+	settled := !args.DryRun && len(left) == 0
 	if commit == old {
-		return reply, nil
+		if settled {
+			reply.Purge, err = r.markStale(ctx, h, seen, plan.live, tip)
+		}
+		return reply, err
 	}
 	for _, captured := range h.base.view.Repos() {
 		if captured.Path == "" && captured.Head != "" && captured.Head != old && !plan.replayed {
@@ -188,6 +195,10 @@ func (r *Registry) Land(ctx context.Context, args api.LandArgs) (api.LandReply, 
 	}
 	if plan.replayed {
 		reply.ReplayedFrom = tip
+		return reply, nil
 	}
-	return reply, nil
+	if settled {
+		reply.Purge, err = r.markStale(ctx, h, seen, plan.live, tip)
+	}
+	return reply, err
 }

@@ -107,6 +107,11 @@ uncommitted edits instead of commits.
   the commits as branch `B` instead.
 - `rm` refuses a checkout holding commits no branch of the folder reaches.
   Land them first; `rm --force` discards them.
+- A land or apply that leaves the folder holding everything the checkout has
+  (no conflicts, nothing uncommitted left behind, no commit only it keeps)
+  marks it stale: the daemon removes it a day later unless its source files
+  or HEAD change first. Build output does not count. `ovnfs ls` shows when,
+  as PURGE.
 - `ovnfs apply NAME` temporarily snapshots the checkout, then three-way merges
   each changed source path into the folder against the checkout's base. Commits are
   flattened: their changes land as uncommitted edits, and new files arrive

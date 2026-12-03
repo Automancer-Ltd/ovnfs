@@ -257,9 +257,14 @@ func printCheckouts(w io.Writer, r api.LsReply) {
 		}
 	}
 	if len(r.Checkouts) > 0 {
-		// SESSION only once an agent session opened one of them.
+		// SESSION only once an agent session opened one of them, PURGE once
+		// the daemon is to remove one.
 		sessions := slices.ContainsFunc(r.Checkouts, func(h api.Checkout) bool { return h.Session != "" })
+		purges := slices.ContainsFunc(r.Checkouts, func(h api.Checkout) bool { return !h.Purge.IsZero() })
 		header := []string{paint(w, styleBold, "CHECKOUT"), paint(w, styleBold, "SOURCE"), paint(w, styleBold, "SNAPS"), paint(w, styleBold, "CHANGED"), paint(w, styleBold, "TOUCHED")}
+		if purges {
+			header = append(header, paint(w, styleBold, "PURGE"))
+		}
 		if sessions {
 			header = append(header, paint(w, styleBold, "SESSION"))
 		}
@@ -272,6 +277,9 @@ func printCheckouts(w io.Writer, r api.LsReply) {
 				fmt.Sprint(snaps[h.Name]),
 				paintIf(w, h.Dirty, styleYellow, paintIf(w, !h.Dirty, styleGreen, yesNo(h.Dirty))),
 				paint(w, styleDim, stamp(h.Touched)),
+			}
+			if purges {
+				row = append(row, paintIf(w, !h.Purge.IsZero(), styleYellow, stamp(h.Purge)))
 			}
 			if sessions {
 				row = append(row, paint(w, styleDim, orDefault(h.Session, "-")))
@@ -324,7 +332,10 @@ func (s selectFlags) args() api.Select {
 type seconds float64
 
 // String renders the duration for help text.
-func (s seconds) String() string { return time.Duration(float64(s) * float64(time.Second)).String() }
+func (s seconds) String() string { return s.duration().String() }
+
+// duration converts the option for Go APIs.
+func (s seconds) duration() time.Duration { return time.Duration(float64(s) * float64(time.Second)) }
 
 // UnmarshalText parses one duration, as kong hands a flag's value over.
 func (s *seconds) UnmarshalText(text []byte) error {
@@ -645,7 +656,11 @@ func (cmd *applyCmd) Run(c *cli) error {
 	if r.Pullable {
 		advice.instead = fmt.Sprintf("`%s` merges the folder into the checkout instead, to resolve them there", paint(stderr, styleAccent, "ovnfs pull "+a.Checkout))
 	}
-	return printMerge(c, r, a.DryRun, advice)
+	if err := printMerge(c, r, a.DryRun, advice); err != nil || c.json {
+		return err
+	}
+	printPurge(a.Checkout, r.Purge)
+	return nil
 }
 
 // landCmd puts a checkout's commits on the branch checked out in its folder
@@ -716,6 +731,7 @@ func (cmd *landCmd) Run(c *cli) error {
 		}
 		if r.Left == 0 {
 			fmt.Fprintf(stderr, "%s: %s holds no commit beyond %s\n", paint(stderr, styleYellow, "nothing to land"), a.Checkout, r.Branch)
+			printPurge(a.Checkout, r.Purge)
 			return nil
 		}
 		fmt.Fprintf(stderr, "%s: %s holds no commit beyond %s; `%s` merges its %s\n",
@@ -732,7 +748,17 @@ func (cmd *landCmd) Run(c *cli) error {
 		fmt.Fprintf(stderr, "%s in %s outside those commits; `%s` merges them as uncommitted edits\n",
 			paint(stderr, styleYellow, plural(r.Left, "path stays changed", "paths stay changed")), a.Checkout, paint(stderr, styleAccent, "ovnfs apply "+a.Checkout))
 	}
+	printPurge(a.Checkout, r.Purge)
 	return nil
+}
+
+// printPurge says when the daemon removes a checkout an apply or land made
+// stale (api.Checkout.Purge); nothing for zero.
+func printPurge(name string, at time.Time) {
+	if !at.IsZero() {
+		fmt.Fprintf(stderr, "%s: the folder holds all %s has; it is removed at %s unless its source files or git HEAD change first\n",
+			paint(stderr, styleDim, "stale"), name, stamp(at))
+	}
 }
 
 // pullCmd merges newer source changes into a checkout: its folder's, or those

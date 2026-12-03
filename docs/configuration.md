@@ -293,6 +293,7 @@ env:
 | `git_remotes` | boolean | user file only: give a repository a git remote `ovnfs/NAME` per checkout (default true) |
 | `git_hooks` | boolean | user file only: link each checkout's private git directory to the repository's hooks (default false) |
 | `local` | string | user file only: how new checkouts serve `local` paths — `virtual` (default, read live from the folder until written) or `frozen` (clone/copy at open) |
+| `stale_purge` | duration | user file only: how long after an `apply` or `land` left the folder holding all a checkout has the daemon removes it, unless its source files or git HEAD change first (default 24h; `7d`, `2w` work too; 0 never removes one) |
 
 `rules` is a block scalar (`rules: |`) with one `<class> <predicate>` per line.
 Blank lines and lines starting with `#` are skipped; `#` after whitespace
@@ -326,7 +327,7 @@ For each setting, the explicit `serve` flag wins over its environment variable,
 which wins over the user file, which wins over the built-in default. The
 environment variables are `OVNFS_MEMORY`, `OVNFS_FSYNC`, `OVNFS_BLOB_CACHE`,
 `OVNFS_ATIME`, `OVNFS_ALLOW_OTHER`, `OVNFS_NFS_IO_SIZE`, `OVNFS_NFS_NOINTR`, `OVNFS_NFS_XATTRS`,
-`OVNFS_GIT_REMOTES`, `OVNFS_GIT_HOOKS` and `OVNFS_IDLE_EXIT`;
+`OVNFS_GIT_REMOTES`, `OVNFS_GIT_HOOKS`, `OVNFS_STALE_PURGE` and `OVNFS_IDLE_EXIT`;
 `proto` has no environment variable.
 Serve settings take effect the next time the daemon starts.
 
@@ -349,7 +350,7 @@ ovnfs config edit --global
 The keys are `rules`, `cache.ROOT.rebuild`, `cache.ROOT.key`, `env.image`,
 `env.setup` and the daemon settings `state`, `mount`, `proto`, `memory`,
 `fsync`, `blob_cache`, `atime`, `allow_other`, `nfs_io_size`, `nfs_nointr`, `nfs_xattrs`,
-`git_remotes`, `git_hooks` and `local`.
+`git_remotes`, `git_hooks`, `local` and `stale_purge`.
 A cache root may hold dots (`cache.web/.next.key`) and matches its entry
 however it is spelled (`cache.web/dist.rebuild` finds `./web/dist`).
 `rules`, `env.setup` and
