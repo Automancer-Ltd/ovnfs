@@ -471,7 +471,9 @@ func (c *conn) flush() {
 				// Listener wrappers hide net.UnixConn/net.TCPConn from
 				// net.Buffers.WriteTo, which would fall back to one Write per
 				// reply; delegate when the wrapper exposes WriteBuffers.
-				if w, ok := c.nc.(interface{ WriteBuffers(net.Buffers) (int64, error) }); ok {
+				if w, ok := c.nc.(interface {
+					WriteBuffers(net.Buffers) (int64, error)
+				}); ok {
 					_, err = w.WriteBuffers(iov)
 				} else {
 					_, err = iov.WriteTo(c.nc)
