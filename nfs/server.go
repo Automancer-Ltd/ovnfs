@@ -105,8 +105,40 @@ func (s *Server) Serve(l net.Listener) error {
 			continue
 		}
 		delay = 0
+		sizeBuffers(nc)
 		c := &conn{srv: s, nc: nc}
 		go c.serve()
+	}
+}
+
+// Socket buffer sizes tried on a Unix connection, largest first: macOS gives a
+// Unix stream socket 8 KiB, so a 128 KiB READ reply crosses in 16 pieces, each
+// running the NFS client's receive upcall synchronously inside write(2).
+const (
+	sockBufferMax = 2 << 20
+	sockBufferMin = 256 << 10
+)
+
+// sizeBuffers raises a Unix connection's send and receive buffers so a full
+// READ reply or WRITE request crosses without being sliced at the 8 KiB
+// default, halving from sockBufferMax to sockBufferMin while the OS refuses.
+func sizeBuffers(c net.Conn) {
+	for {
+		if u, ok := c.(*net.UnixConn); ok {
+			for _, set := range []func(int) error{u.SetReadBuffer, u.SetWriteBuffer} {
+				for size := sockBufferMax; size >= sockBufferMin; size /= 2 {
+					if set(size) == nil {
+						break
+					}
+				}
+			}
+			return
+		}
+		u, ok := c.(interface{ Unwrap() net.Conn })
+		if !ok {
+			return
+		}
+		c = u.Unwrap()
 	}
 }
 

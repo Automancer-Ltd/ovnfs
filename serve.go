@@ -534,6 +534,9 @@ func (c *fileConn) WriteBuffers(buffers net.Buffers) (int64, error) {
 	return buffers.WriteTo(c.Conn)
 }
 
+// Unwrap returns the underlying connection for transport-specific tuning.
+func (c *fileConn) Unwrap() net.Conn { return c.Conn }
+
 // Close forgets and closes the connection.
 func (c *fileConn) Close() error {
 	c.l.mu.Lock()

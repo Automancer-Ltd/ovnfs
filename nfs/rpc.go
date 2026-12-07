@@ -282,6 +282,7 @@ var quickProc = [...]bool{
 	v3Lookup:   true,
 	v3Access:   true,
 	v3Readlink: true,
+	v3Read:     true,
 	v3Write:    true,
 	v3Create:   true,
 	v3FSStat:   true,
@@ -467,7 +468,14 @@ func (c *conn) flush() {
 					c.iov = append(c.iov, *b)
 				}
 				iov := c.iov
-				_, err = iov.WriteTo(c.nc)
+				// Listener wrappers hide net.UnixConn/net.TCPConn from
+				// net.Buffers.WriteTo, which would fall back to one Write per
+				// reply; delegate when the wrapper exposes WriteBuffers.
+				if w, ok := c.nc.(interface{ WriteBuffers(net.Buffers) (int64, error) }); ok {
+					_, err = w.WriteBuffers(iov)
+				} else {
+					_, err = iov.WriteTo(c.nc)
+				}
 				clear(c.iov)
 				c.iov = c.iov[:0]
 			}

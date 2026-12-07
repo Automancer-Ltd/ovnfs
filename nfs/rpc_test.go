@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"syscall"
 	"testing"
@@ -136,5 +137,41 @@ func TestListingContinuation(t *testing.T) {
 	s.dirs = dirCache{}
 	if again, st := s.list(dir, firstCookie, fresh.verf); st != stOK || again.verf != fresh.verf {
 		t.Fatalf("unchanged directory did not continue: %v", st)
+	}
+}
+
+type vectoredConn struct {
+	net.Conn
+	vectored int
+}
+
+func (c *vectoredConn) WriteBuffers(buffers net.Buffers) (int64, error) {
+	c.vectored++
+	return buffers.WriteTo(c.Conn)
+}
+
+// TestFlushUsesWriteBuffers checks that flush delegates batched replies to a
+// connection wrapper's WriteBuffers so listener wrappers keep writev.
+func TestFlushUsesWriteBuffers(t *testing.T) {
+	srv, cli := net.Pipe()
+	defer srv.Close()
+	defer cli.Close()
+	vc := &vectoredConn{Conn: srv}
+	c := &conn{nc: vc}
+	r1 := []byte("first")
+	r2 := []byte("second")
+	c.queued = []*[]byte{&r1, &r2}
+	done := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, len(r1)+len(r2))
+		_, _ = io.ReadFull(cli, buf)
+		done <- buf
+	}()
+	c.flush()
+	if got := string(<-done); got != "firstsecond" {
+		t.Fatalf("flushed %q, want firstsecond", got)
+	}
+	if vc.vectored != 1 {
+		t.Fatalf("WriteBuffers calls = %d, want 1", vc.vectored)
 	}
 }
