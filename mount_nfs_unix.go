@@ -22,29 +22,9 @@ type nfsMountReport struct {
 // nfsMountMismatch identifies the first expected option absent from the live
 // mount. Unreadable or missing reports fail closed, without unmounting anything.
 func nfsMountMismatch(data []byte, mount string, command []string) (string, error) {
-	var reports map[string]nfsMountReport
-	if err := json.Unmarshal(data, &reports); err != nil {
-		return "", fmt.Errorf("decoding NFS mount parameters: %w", err)
-	}
-	var actual map[string]string
-	for _, report := range reports {
-		if report.Mount != mount {
-			continue
-		}
-		if len(report.Current.Parameters) == 0 {
-			return "", fmt.Errorf("NFS mount %s has no current parameters", mount)
-		}
-		actual = make(map[string]string)
-		for _, options := range [][]string{report.Current.General.Flags, report.Current.Parameters} {
-			for _, option := range options {
-				key, value, _ := strings.Cut(option, "=")
-				actual[key] = value
-			}
-		}
-		break
-	}
-	if actual == nil {
-		return "", fmt.Errorf("NFS mount %s missing from nfsstat", mount)
+	actual, err := nfsMountParameters(data, mount)
+	if err != nil {
+		return "", err
 	}
 	var expected string
 	for i, arg := range command {
@@ -79,4 +59,30 @@ func nfsMountMismatch(data []byte, mount string, command []string) (string, erro
 		}
 	}
 	return "", nil
+}
+
+// nfsMountParameters reads the current flags and NFS parameters of the mount
+// at mount from an nfsstat -f JSON -m report, keyed by option name.
+func nfsMountParameters(data []byte, mount string) (map[string]string, error) {
+	var reports map[string]nfsMountReport
+	if err := json.Unmarshal(data, &reports); err != nil {
+		return nil, fmt.Errorf("decoding NFS mount parameters: %w", err)
+	}
+	for _, report := range reports {
+		if report.Mount != mount {
+			continue
+		}
+		if len(report.Current.Parameters) == 0 {
+			return nil, fmt.Errorf("NFS mount %s has no current parameters", mount)
+		}
+		actual := make(map[string]string)
+		for _, options := range [][]string{report.Current.General.Flags, report.Current.Parameters} {
+			for _, option := range options {
+				key, value, _ := strings.Cut(option, "=")
+				actual[key] = value
+			}
+		}
+		return actual, nil
+	}
+	return nil, fmt.Errorf("NFS mount %s missing from nfsstat", mount)
 }

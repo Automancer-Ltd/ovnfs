@@ -590,7 +590,8 @@ func mountInProcess(proto string, e *export.Export, mount string, opts ovnfuse.O
 // listenAndMount serves NFS or SMB and mounts it at mount with the system
 // client (see [attach]). A mount a previous run left keeps dialing what it was
 // made with: the persisted port, or the state directory's NFS socket
-// ([mountLocal]). A new NFS mount on macOS gets the socket unless address asks
+// ([mountLocal]); a mount dialing another server fails startup
+// ([claimMount]). A new NFS mount on macOS gets the socket unless address asks
 // for TCP, and falls back to TCP when the socket mount fails. An SMB client
 // that dials one port only pins it, overriding an earlier run's port. SMB
 // authenticates with the state directory's account where the OS has one
@@ -599,6 +600,11 @@ func mountInProcess(proto string, e *export.Export, mount string, opts ovnfuse.O
 func listenAndMount(reg *checkout.Registry, e *export.Export, proto, address, state, mount string, settings mountSettings, served chan<- error, smbStarted func(*smb.Server)) (int, *fileListener, error) {
 	savedProto, savedPort := reg.Listen()
 	remount := mounted(mount)
+	if remount {
+		if err := claimMount(mount, state, savedPort); err != nil {
+			return 0, nil, err
+		}
+	}
 	socket := savedProto == "nfs" && savedPort == 0 // the previous run served the NFS socket
 	if savedProto != "" && savedProto != proto {
 		if remount {

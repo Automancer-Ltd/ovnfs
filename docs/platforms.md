@@ -86,7 +86,11 @@ a previously reported larger size to fill out the end of a smaller file.
 On macOS, startup and `restart` keep a retained NFS mount when its options
 match, but retire every non-root handle so cached files are recovered through
 fresh lookups. A mismatch is logged and forces an unmount and fresh mount,
-even when busy. Retiring handles may interrupt operations on files that
+even when busy. Only the daemon's own mount is kept or replaced, one dialing
+its state directory's NFS socket or the port it last served: when the mount at
+its path dials another server, as one a daemon on another state directory
+made does when both use the default mount, startup fails and names that
+server. Retiring handles may interrupt operations on files that
 remain open across the restart; replacing a mount may additionally lose
 unflushed client writes.
 

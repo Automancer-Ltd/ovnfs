@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 )
 
 // smbClientPort is 0: mount_smbfs and mount.cifs dial any port.
@@ -64,6 +65,38 @@ func matchMount(proto string, addr net.Addr, dir string, settings mountSettings)
 	cmd := remountCmd(dir, atimeOption(settings.Atime))
 	_, err := mountOutput(context.Background(), cmd)
 	return err
+}
+
+// claimMount lets a starting daemon on state reconcile the mount already at
+// dir only when the mount is its own: one dialing state's NFS socket or
+// savedPort, the TCP port it last served. A mount whose server cannot be read
+// counts as its own. The mount default does not depend on the state, so a
+// daemon on another state would otherwise replace a live daemon's mount, and
+// with it every checkout that daemon serves.
+func claimMount(dir, state string, savedPort int) error {
+	server, err := mountedServer(dir)
+	if err != nil {
+		return fmt.Errorf("reading the server of the mount at %s: %w", dir, err)
+	}
+	if foreignServer(server, state, savedPort) {
+		return fmt.Errorf("%s is mounted from %s, not by this daemon (state %s): stop the daemon serving it (unmount it if none does) or pass this daemon its own --mount", dir, server, state)
+	}
+	return nil
+}
+
+// foreignServer reports whether a mount dialing server belongs to another
+// server than the daemon on state, which last served TCP on savedPort (0 when
+// it served none or the NFS socket). server is an NFS socket path or a TCP
+// host:port; "", unreadable, counts as the daemon's own.
+func foreignServer(server, state string, savedPort int) bool {
+	if server == "" {
+		return false
+	}
+	if filepath.IsAbs(server) {
+		return mountPath(server) != mountPath(nfsSocket(state))
+	}
+	host, port, err := net.SplitHostPort(server)
+	return err != nil || host != "127.0.0.1" || savedPort == 0 || port != strconv.Itoa(savedPort)
 }
 
 // makeMountPoint creates the directory the mount covers.

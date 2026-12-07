@@ -156,6 +156,10 @@ func mapDrive(drive, remote string, port int, user, password string) error {
 // and listenAndMount binds the persisted port this mapping dials.
 func matchMount(string, net.Addr, string, mountSettings) error { return nil }
 
+// claimMount accepts the mount: mounted counts only drives mapped to this
+// daemon's share, and such a mapping names no port to tell servers apart.
+func claimMount(string, string, int) error { return nil }
+
 // unmount removes this daemon's mapped SMB drive holding dir, suppressing the interactive prompt.
 func unmount(dir string, _ bool) error {
 	if !mounted(dir) {
