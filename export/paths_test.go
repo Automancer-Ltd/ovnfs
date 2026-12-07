@@ -89,9 +89,19 @@ func TestLookedUpIDsResolveWithoutLocating(t *testing.T) {
 		}
 		return id
 	}
+	// AllocsPerRun counts every malloc in the process, so a GC emptying a
+	// sync.Pool or another goroutine's burst can land in either measurement.
+	// Noise only adds: the fewest of a few rounds is the call's own cost.
+	fewest := func(f func()) float64 {
+		least := testing.AllocsPerRun(50, f)
+		for range 4 {
+			least = min(least, testing.AllocsPerRun(50, f))
+		}
+		return least
+	}
 	gen := n.Generation(lookup())
-	alone := testing.AllocsPerRun(50, func() { lookup() })
-	resolved := testing.AllocsPerRun(50, func() {
+	alone := fewest(func() { lookup() })
+	resolved := fewest(func() {
 		if p, ok := n.Path(lookup(), gen); !ok || p != "co/source" {
 			t.Fatalf("looked-up id resolves to %q (%v)", p, ok)
 		}
