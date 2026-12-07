@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+
+	"github.com/go-git/go-billy/v5"
 )
 
 // renameErrFS fails every rename with a wrapped host error.
@@ -255,7 +257,6 @@ func TestLinkErrors(t *testing.T) {
 		want status
 	}{
 		{syscall.EXDEV, stXDev},
-		{syscall.EEXIST, stExist},
 		{syscall.EPERM, stPerm},
 		{syscall.EACCES, stAccess},
 		{syscall.EROFS, stROFS},
@@ -358,5 +359,82 @@ func TestSymlinkModeDoesNotFollowDanglingTarget(t *testing.T) {
 	})
 	if st != stNotSupp {
 		t.Fatalf("SETATTR size of a symlink: %d, want NOTSUPP", st)
+	}
+}
+
+// refuseFS refuses to create the names in refused with EEXIST though they do
+// not exist, as the overlay refuses a case or Unicode normalization variant
+// of a name its upper holds on a volume that takes both for one entry.
+type refuseFS struct {
+	*testFS
+	refused map[string]bool
+}
+
+// refuse is EEXIST for a refused p.
+func (f *refuseFS) refuse(op, p string) error {
+	if f.refused[clean(p)] {
+		return &os.PathError{Op: op, Path: p, Err: syscall.EEXIST}
+	}
+	return nil
+}
+
+func (f *refuseFS) OpenFile(p string, flag int, perm os.FileMode) (billy.File, error) {
+	if flag&os.O_CREATE != 0 {
+		if err := f.refuse("open", p); err != nil {
+			return nil, err
+		}
+	}
+	return f.testFS.OpenFile(p, flag, perm)
+}
+
+func (f *refuseFS) MkdirAll(p string, perm os.FileMode) error {
+	if err := f.refuse("mkdir", p); err != nil {
+		return err
+	}
+	return f.testFS.MkdirAll(p, perm)
+}
+
+func (f *refuseFS) Symlink(target, link string) error {
+	if err := f.refuse("symlink", link); err != nil {
+		return err
+	}
+	return f.testFS.Symlink(target, link)
+}
+
+func (f *refuseFS) Link(oldname, newname string) error {
+	if err := f.refuse("link", newname); err != nil {
+		return err
+	}
+	return f.testFS.Link(oldname, newname)
+}
+
+// TestRefusedNameIsNotExist checks that a name the backend refuses with
+// EEXIST while LOOKUP does not find it fails INVAL rather than EXIST, except
+// for an EXCLUSIVE CREATE: macOS's open without O_EXCL repeats a CREATE that
+// fails EXIST until LOOKUP finds the name, forever, and its mkdir turns EXIST
+// into ENOENT (issue #130).
+func TestRefusedNameIsNotExist(t *testing.T) {
+	fs := &refuseFS{testFS: newTestFS(t), refused: map[string]bool{"variant": true}}
+	fs.write(t, "f", "x")
+	c := v3server(t, fs)
+	if st, _ := c.v3call(v3Lookup, func(e *encoder) { dirop(e, 1, "variant") }); st != stNoEnt {
+		t.Fatalf("LOOKUP: %d, want NOENT", st)
+	}
+	for _, tc := range []struct {
+		name string
+		proc uint32
+		args func(*encoder)
+		want status
+	}{
+		{"CREATE UNCHECKED", v3Create, func(e *encoder) { dirop(e, 1, "variant"); e.u32(createUnchecked); noSattr(e) }, stInval},
+		{"CREATE GUARDED", v3Create, func(e *encoder) { dirop(e, 1, "variant"); e.u32(createGuarded); noSattr(e) }, stInval},
+		{"CREATE EXCLUSIVE", v3Create, func(e *encoder) { dirop(e, 1, "variant"); e.u32(createExclusive); e.u64(42) }, stExist},
+		{"MKDIR", v3Mkdir, func(e *encoder) { dirop(e, 1, "variant"); noSattr(e) }, stInval},
+		{"SYMLINK", v3Symlink, func(e *encoder) { dirop(e, 1, "variant"); noSattr(e); e.str("t") }, stInval},
+		{"LINK", v3Link, raw(linkArgs(fs.FileID("f"), 1, "variant")), stInval},
+	} {
+		if st, _ := c.v3call(tc.proc, tc.args); st != tc.want {
+			t.Errorf("%s: %d, want %d", tc.name, st, tc.want)
+		}
 	}
 }

@@ -41,6 +41,23 @@ const (
 	stDelay status = 10008
 )
 
+// createStatus is the status of a call creating p that failed with err. A
+// backend may refuse a name LOOKUP does not find with EEXIST: the overlay
+// does for a case or Unicode normalization variant of a name its upper holds
+// on a volume that takes both for one entry, while lookups match names
+// exactly. EXIST would tell the client that p exists, and clients act on it
+// by looking p up: macOS's open without O_EXCL takes it for a create race and
+// creates again, forever, and its mkdir reports ENOENT. Such a name is
+// refused with INVAL instead; EXIST stays for a p that exists.
+func (s *Server) createStatus(p string, err error) status {
+	if errors.Is(err, os.ErrExist) && !notEmpty(err) {
+		if _, lerr := s.FS.Lstat(p); errors.Is(lerr, os.ErrNotExist) {
+			return stInval
+		}
+	}
+	return statusOf(err)
+}
+
 // statusOf maps a backend error to the status that keeps its errno, so
 // clients see EXDEV (and copy across checkouts), ENOTEMPTY, EPERM and EACCES
 // as such rather than as I/O errors. Errors without a closer status are stIO.

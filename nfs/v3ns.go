@@ -110,7 +110,9 @@ const (
 // O_EXCL opens send, refuses an existing name unless an EXCLUSIVE create
 // with the same verifier made it (a retransmission); the client sets the
 // attributes with SETATTR afterwards. Without it, macOS would fall back to
-// UNCHECKED and O_EXCL would not be exclusive.
+// UNCHECKED and O_EXCL would not be exclusive. A name the backend refuses
+// though LOOKUP does not find it fails EXIST for EXCLUSIVE, as O_EXCL on the
+// backend's volume would, and INVAL otherwise ([Server.createStatus]).
 //
 // A file created without its owner's write permission stays open for the
 // creator's writes (v3State.kept).
@@ -153,7 +155,10 @@ func (s *Server) create3(d *decoder, res *encoder) status {
 		}
 	}
 	if err != nil {
-		return statusOf(err)
+		if how == createExclusive {
+			return statusOf(err)
+		}
+		return s.createStatus(p, err)
 	}
 	fid := s.FS.FileID(p)
 	if fid == 0 {
@@ -261,7 +266,7 @@ func (s *Server) mkdir3(d *decoder, res *encoder) status {
 		perm = goMode(sa.mode) & os.ModePerm
 	}
 	if err := s.FS.MkdirAll(p, perm); err != nil {
-		return statusOf(err)
+		return s.createStatus(p, err)
 	}
 	s.changes.markDir(id)
 	if st := s.apply3(p, &sa); st != stOK {
@@ -291,7 +296,7 @@ func (s *Server) symlink3(d *decoder, res *encoder) status {
 		return stExist
 	}
 	if err := s.FS.Symlink(target, p); err != nil {
-		return statusOf(err)
+		return s.createStatus(p, err)
 	}
 	s.changes.markDir(id)
 	if st := s.apply3(p, &sa); st != stOK {
@@ -348,7 +353,7 @@ func (s *Server) mknod3(d *decoder, res *encoder) status {
 	}
 	p := path.Join(dir, name)
 	if err := maker.Mknod(p, mode); err != nil {
-		return statusOf(err)
+		return s.createStatus(p, err)
 	}
 	s.changes.markDir(id)
 	if st := s.apply3(p, &sa); st != stOK {
@@ -507,7 +512,7 @@ func (s *Server) link3(d *decoder, res *encoder) status {
 	err = s.FS.Link(p, path.Join(dir, name))
 	s.Recall(id)
 	if err != nil {
-		return statusOf(err)
+		return s.createStatus(path.Join(dir, name), err)
 	}
 	s.changes.markDir(dirID)
 	s.postOp3(res, id, p)

@@ -232,7 +232,7 @@ func (x *v4compound) create() status {
 			err = x.s.FS.MkdirAll(p, mode)
 		}
 		if err != nil {
-			return statusOf(err)
+			return x.s.createStatus(p, err)
 		}
 		if s := x.s.apply4(p, &sa, nil); s != stOK {
 			return s
@@ -385,7 +385,7 @@ func (x *v4compound) link() status {
 	cinfo.after = x.s.changeAt4(dir.path)
 	unlock()
 	if err != nil {
-		return statusOf(err)
+		return x.s.createStatus(v4Join(dir.path, name), err)
 	}
 	// The link count, and so the change attribute, of the file moved.
 	x.changed(src.id)

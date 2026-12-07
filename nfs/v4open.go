@@ -289,7 +289,10 @@ func (s *Server) createFile4(p string, id uint64, exists bool, how uint32, write
 	}
 	f, err := s.FS.OpenFile(p, flags, mode)
 	if err != nil {
-		return nil, v4bitmap{}, statusOf(err)
+		if how == create4Exclusive {
+			return nil, v4bitmap{}, statusOf(err)
+		}
+		return nil, v4bitmap{}, s.createStatus(p, err)
 	}
 	if st := s.apply4(p, sa, f); st != stOK {
 		_ = f.Close()

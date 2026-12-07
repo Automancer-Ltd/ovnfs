@@ -698,7 +698,11 @@ the upper on disk trails it:
   name the volume would take for another entry of the directory (where the
   host's create without `O_EXCL` would open that entry and its rename would
   replace it); a rename that changes only the case or normalization of an
-  entry's own name goes through. Lookups still match names exactly.
+  entry's own name goes through. Lookups still match names exactly. NFS
+  answers such an `EEXIST` with `INVAL` (`EINVAL` in the client), except for
+  an exclusive create (`O_EXCL`): a client told that a name it cannot look up
+  exists looks it up again, and macOS's open without `O_EXCL` then repeats
+  the create forever while its mkdir reports `ENOENT`.
 - A spill writes a staged copy and installs it with a rename outside the
   checkout's lock, as do the other host changes that run in their calls
   (opens, renames, removes and links the queue does not take): other calls on
