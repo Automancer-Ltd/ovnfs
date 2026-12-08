@@ -73,6 +73,8 @@ func (h *opsHandler) Call(ctx context.Context, op string, raw json.RawMessage) (
 		return dispatch(ctx, raw, func(context.Context, struct{}) (api.Status, error) {
 			s := api.Status{Version: protocolVersion, BuildVersion: processBuild.Version, PID: os.Getpid(), Uptime: time.Since(h.started).Seconds(), Proto: h.welcome.Proto, Port: h.welcome.Port, Mount: h.welcome.Mount, State: h.welcome.State, Socket: socketPath(h.welcome.State)}
 			h.reg.Counts(&s)
+			views := h.reg.ViewStates()
+			s.Views = &views
 			reportHeap(&s)
 			if w := vnodeWarning(h.reg.Largest()); w != "" {
 				s.Warnings = append(s.Warnings, w)
@@ -97,6 +99,8 @@ func (h *opsHandler) Call(ctx context.Context, op string, raw json.RawMessage) (
 		return dispatch(ctx, raw, h.reg.Apply)
 	case "land":
 		return dispatch(ctx, raw, h.reg.Land)
+	case "reclaim":
+		return dispatch(ctx, raw, h.reg.Reclaim)
 	case "rm":
 		return dispatch(ctx, raw, done(h.reg.Rm))
 	case "prune":

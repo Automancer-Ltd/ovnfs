@@ -120,6 +120,8 @@ func serveDefaults(conf manifest.Daemon) kong.Option {
 		"local_default":       cmp.Or(os.Getenv("OVNFS_LOCAL"), conf.Local, "virtual"),
 		"idle_exit_default":   cmp.Or(os.Getenv("OVNFS_IDLE_EXIT"), defaultIdleExit.String()),
 		"stale_purge_default": cmp.Or(os.Getenv("OVNFS_STALE_PURGE"), conf.StalePurge, defaultStalePurge.String()),
+		"view_settle_default": cmp.Or(os.Getenv("OVNFS_VIEW_SETTLE"), checkout.DefaultViewSettle.String()),
+		"reclaim_default":     cmp.Or(os.Getenv("OVNFS_RECLAIM"), conf.Reclaim, strings.Join(checkout.DefaultReclaimable, ",")),
 	}
 }
 
@@ -138,6 +140,9 @@ type serveCmd struct {
 	GitRemotes bool     `help:"Give each source repository a git remote ovnfs/NAME per checkout of it." default:"${git_remotes_default}" negatable:""`
 	GitHooks   bool     `help:"Link each checkout's git hooks to its source repository's, so git runs the hooks a linked worktree would." default:"${git_hooks_default}" negatable:""`
 	Local      string   `name:"local" help:"How local paths are served in new checkouts: virtual (default, read from the folder until written) or frozen (clone or copy at open)." default:"${local_default}" enum:"virtual,frozen"`
+
+	ViewSettle time.Duration `name:"view-settle" hidden:"" help:"How long after the mount starts every checkout's use reads unknown, and how long a checkout stays idle before the kernel is asked to drop its unused inodes." default:"${view_settle_default}"`
+	Reclaim    string        `name:"reclaim" help:"Names, comma-separated, of rebuildable trees reclaim may remove from checkouts; empty allows none." default:"${reclaim_default}"`
 
 	IdleExit   time.Duration `name:"idle-exit" help:"Unmount and exit after this long with no checkouts and no admin connection; the next client starts another daemon. 0 never exits." default:"${idle_exit_default}"`
 	StalePurge seconds       `name:"stale-purge" help:"Remove a checkout this long after an apply or land left its folder holding all it has, unless its source files or git HEAD change first; build output does not count. 12h, 7d; 0 never removes one." default:"${stale_purge_default}"`
@@ -262,6 +267,7 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	defer rec.Close() // after the registry's, whose final work it records
 	reg, err := checkout.Open(checkout.Config{State: state, Mount: mount, UserHome: userHome, Node: node, Emit: hub.emit, Fetch: lk.fetch, Search: lk.search,
 		Memory: mem, BlobCache: int64(cmd.BlobCache), GitRemotes: cmd.GitRemotes, GitHooks: cmd.GitHooks, FrozenLocal: cmd.Local == "frozen", StalePurge: cmd.StalePurge.duration(), Logf: log.Printf, Stats: rec,
+		ViewSettle: cmd.ViewSettle, Reclaimable: reclaimList(cmd.Reclaim),
 		Quiesce: func(ctx context.Context) (func(), error) {
 			if s := smbServer.Load(); s != nil {
 				return s.Quiesce(ctx)
@@ -324,9 +330,12 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 	port := 0
 	release := func(force bool) error { return unmount(mount, force) }
 	if proto == "fuse" || proto == "winfsp" {
-		srv, mountErr := mountInProcess(proto, e, mount, ovnfuse.Options{Atime: cmd.Atime, AllowOther: cmd.AllowOther})
+		srv, mountErr := mountInProcess(proto, e, mount, ovnfuse.Options{Atime: cmd.Atime, AllowOther: cmd.AllowOther, PruneDelay: cmd.ViewSettle})
 		if mountErr != nil {
 			return mountErr
+		}
+		if counted, ok := srv.(mountHolds); ok {
+			reg.SetViewProbe(viewProbe{mount: counted, shares: checkoutShares})
 		}
 		release = srv.Unmount
 		if s, ok := srv.(*ovnfuse.Server); ok {
