@@ -25,6 +25,9 @@ type shares struct {
 	e   *export.Export
 	mu  sync.Mutex
 	on  map[shareKey]share
+	// ever names every checkout shared since the daemon started: clients of
+	// a share may outlive its listener, and the mount cannot count them.
+	ever map[string]bool
 }
 
 // shareKey names one share: a checkout and the protocol it is served with.
@@ -48,7 +51,7 @@ func newShares(state string, reg *checkout.Registry, e *export.Export) (*shares,
 	if err := os.MkdirAll(filepath.Join(dir, "kernel"), 0o700); err != nil {
 		return nil, err
 	}
-	return &shares{dir: dir, reg: reg, e: e, on: map[shareKey]share{}}, nil
+	return &shares{dir: dir, reg: reg, e: e, on: map[shareKey]share{}, ever: map[string]bool{}}, nil
 }
 
 // Share starts (or replaces) a checkout's remote-fs or kernel-client socket.
@@ -77,6 +80,7 @@ func (s *shares) Share(_ context.Context, args api.ShareArgs) (api.ShareReply, e
 		return api.ShareReply{}, &checkout.Error{Code: "io", Message: err.Error()}
 	}
 	s.on[key] = share{l: l, writable: args.Writable}
+	s.ever[args.Checkout] = true
 	go func() {
 		var err error
 		if args.Kernel {
@@ -89,6 +93,13 @@ func (s *shares) Share(_ context.Context, args api.ShareArgs) (api.ShareReply, e
 		}
 	}()
 	return api.ShareReply{Socket: sock, Writable: args.Writable}, nil
+}
+
+// everShared reports whether checkout name was shared since the daemon started.
+func (s *shares) everShared(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ever[name]
 }
 
 // Close stops a checkout's shares, if any; removed checkouts call it.

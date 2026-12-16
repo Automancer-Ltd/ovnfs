@@ -348,6 +348,7 @@ func (r *Registry) openCheckouts(disks []diskCheckout) error {
 		h := &checkoutRecord{meta: disk.checkoutMeta, base: p.base, stack: append([]string{}, disk.Stack...), upper: p.upper, fs: fss[i]}
 		h.setCaches(p.caches)
 		h.generation.Store(1)
+		h.use.Store(useSeed())
 		if !disk.Wrote.IsZero() {
 			h.wrote.Store(disk.Wrote.UnixNano())
 		}
@@ -760,6 +761,8 @@ func (r *Registry) Ls(ctx context.Context, args api.LsArgs) (api.LsReply, error)
 	reply := api.LsReply{Checkouts: make([]api.Checkout, 0, len(picked)), Snapshots: []api.Snapshot{}}
 	for _, c := range picked {
 		listed[c.Name] = c.life
+		use := r.useOf(c.h)
+		c.Use = &use
 		reply.Checkouts = append(reply.Checkouts, c.Checkout)
 	}
 	r.mu.RLock()

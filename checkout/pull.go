@@ -136,6 +136,7 @@ func (r *Registry) MergePull(ctx context.Context, args api.PullArgs, from store.
 func (r *Registry) mergePull(ctx context.Context, h *checkoutRecord, args api.PullArgs, pulled peer.Pulled, bases map[string]store.File, changes *changeLog) (reply api.PullReply, placed []string, err error) {
 	h.freeze.Lock()
 	defer h.freeze.Unlock()
+	h.use.Add(1)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.checkouts[args.Checkout] != h || h.retired.Load() {

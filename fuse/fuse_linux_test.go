@@ -104,14 +104,19 @@ func (f *fixture) mount(t *testing.T) {
 	t.Cleanup(func() { f.unmount(t) })
 }
 
-// unmount detaches the mount once and waits for the server to stop.
+// unmount detaches the mount once and waits for the server to stop. A plain
+// unmount is refused while a file on the mount is open, and a daemon that has
+// already exited leaves its mount busy; then the forced unmount aborts the
+// connection and detaches the dead mount, so no mount outlives the test.
 func (f *fixture) unmount(t *testing.T) {
 	t.Helper()
 	if f.srv == nil {
 		return
 	}
 	if err := f.srv.Unmount(false); err != nil {
-		t.Error(err)
+		if err := f.srv.Unmount(true); err != nil {
+			t.Error(err)
+		}
 	}
 	f.srv.Wait()
 	f.srv = nil
@@ -198,6 +203,44 @@ func TestRootListsCheckoutsReadOnly(t *testing.T) {
 	}
 	if _, err := os.Stat(f.path("gamma")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing checkout: %v, want ENOENT", err)
+	}
+}
+
+// TestCleanupUnmountsAfterDeadDaemon checks that the fixture's cleanup takes its
+// mount off the mount table when the daemon has already exited and a directory
+// on the mount is still open, so the plain unmount is refused as busy. Such a
+// mount outlived the test before, and left its folder behind under /tmp.
+func TestCleanupUnmountsAfterDeadDaemon(t *testing.T) {
+	f := newFixture(t, map[string]string{"file": "lower"})
+	if f.srv.abort == nil {
+		t.Skip("no fusectl: cannot abort the daemon's connection")
+	}
+	busy, err := os.Open(f.mnt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	// The daemon exits: the kernel aborts its connection, and the mount is dead.
+	if _, err := f.srv.abort.Write([]byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.Wait()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var stx unix.Statx_t
+		if errors.Is(unix.Statx(unix.AT_FDCWD, f.mnt, unix.AT_STATX_FORCE_SYNC, unix.STATX_TYPE, &stx), unix.ENOTCONN) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the dead mount still answers")
+		}
+	}
+	f.unmount(t)
+	mounts, err := os.ReadFile("/proc/self/mounts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(mounts, []byte(" "+f.mnt+" ")) {
+		t.Fatalf("cleanup left %s in the mount table", f.mnt)
 	}
 }
 

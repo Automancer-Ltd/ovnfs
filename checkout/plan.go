@@ -138,6 +138,7 @@ func (r *Registry) Plan(ctx context.Context, args api.PlanArgs) (api.PlanReply, 
 		if err != nil {
 			return api.PlanReply{}, err
 		}
+		defer h.operate()()
 		now, err := r.liveTree(h)
 		if err != nil {
 			return api.PlanReply{}, coded(err)

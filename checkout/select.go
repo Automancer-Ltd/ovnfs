@@ -152,6 +152,7 @@ func (r *Registry) unchanged(h *checkoutRecord, bases map[*baseRecord]map[string
 		}
 		bases[h.base] = from
 	}
+	defer h.operate()()
 	now, err := r.liveTree(h)
 	if err != nil {
 		return false, err

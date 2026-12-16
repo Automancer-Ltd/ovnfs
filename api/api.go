@@ -12,7 +12,7 @@ import (
 )
 
 // Ops lists every operation the daemon serves, in CLI help order.
-var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob", "apply", "land", "pull", "rm", "prune", "drop", "explain", "plan", "profile", "stats", "attach", "push", "share", "subscribe", "stop"}
+var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob", "apply", "land", "pull", "rm", "prune", "drop", "explain", "plan", "profile", "stats", "attach", "push", "share", "subscribe", "stop", "reclaim"}
 
 // Features names optional request fields this daemon honors, so clients can rely on
 // them without a new protocol generation: "new.base" (NewArgs.Base),
@@ -28,10 +28,13 @@ var Ops = []string{"status", "ls", "new", "fork", "snap", "diff", "grep", "glob"
 // "fork.session" (ForkArgs.Session), "rm.if_id" (RmArgs.IfID),
 // "rm.if_touched" (RmArgs.IfTouched), "drop.if_unused" (DropArgs.IfUnused,
 // with Snapshot.DependentCheckouts and Snapshot.DependentSnapshots in ls),
-// and "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch).
+// "touch.splice" (ApplyArgs.Touch, LandArgs.Touch, PullArgs.Touch),
+// "ls.state" (Checkout.Use in ls and Status.Views) and "reclaim" (the
+// reclaim operation, ReclaimArgs).
 var Features = []string{"new.base", "diff.binary", "ls.select", "rm.sticky_snapshots", "prune.sticky_snapshots", "stop.keep_mount",
 	"pull.folder", "apply.atomic", "rm.keep_commits", "diff.paths", "diff.stat", "new.base_checkout", "glob.git_markers", "land.rebase",
-	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice}
+	"land.skip_dirty", "new.session", "fork.session", "rm.if_id", "rm.if_touched", "drop.if_unused", FeatureTouchSplice,
+	"ls.state", "reclaim"}
 
 // FeatureTouchSplice advertises binary post-merge splice batches to the local omp daemon.
 const FeatureTouchSplice = "touch.splice"
@@ -94,6 +97,41 @@ type Checkout struct {
 	// Purge is when the daemon removes the stale checkout unless it changes
 	// first (serve --stale-purge); zero when not stale or with purging off.
 	Purge time.Time `json:"purge,omitzero"`
+	// Use is whether anything uses the checkout now; ls reports it (feature
+	// "ls.state"), other replies leave it out.
+	*Use
+}
+
+// Use states, from the safest reading to the most permissive.
+const (
+	UseUnknown   = "unknown"   // the daemon cannot vouch for the counts: just started, a counter cannot be read, or an error
+	UseActive    = "active"    // a file handle, a call, an operation or a kernel reference holds the checkout
+	UseQuiescent = "quiescent" // nothing holds it: every count below is zero and no operation runs on it
+)
+
+// Use is what holds a checkout at ObservedAt. Every fault leans toward active
+// or unknown: a quiescent reading never hides a use the daemon knows of. It is
+// a hint, not a lock: a call may start right after; reclaim checks again under
+// the checkout's exclusive lock.
+type Use struct {
+	State string `json:"state"`
+	// Generation rises on every file call and every operation on the
+	// checkout (open, create, write, rename, unlink, snap, apply, land, pull,
+	// fork, reclaim, and every lookup or read too) and never goes down while
+	// the checkout exists. It starts near the daemon clock in microseconds,
+	// so it stays below 2^53 and exact in JSON readers that use doubles.
+	Generation  uint64    `json:"generation"`
+	OpenHandles uint64    `json:"open_handles"` // file and directory handles the file server holds open
+	Inflight    uint64    `json:"inflight"`     // file calls and operations running on it now
+	Lookups     uint64    `json:"lookups"`      // inodes of it the kernel holds and has not forgotten
+	ObservedAt  time.Time `json:"observed_at"`  // daemon clock of the reading
+}
+
+// ViewStates counts live checkouts by [Use] state, for status.
+type ViewStates struct {
+	Active    int `json:"active"`
+	Quiescent int `json:"quiescent"`
+	Unknown   int `json:"unknown"`
 }
 
 // Snapshot is an immutable state of a checkout; Tree is its content id once hashed.
@@ -146,6 +184,8 @@ type Status struct {
 	HeapInUse    int64   `json:"heap_in_use"`             // Go heap spans holding objects: live, not yet collected garbage and fragmentation
 	GoHeld       int64   `json:"go_held"`                 // memory the Go runtime holds from the OS (heap, stacks, metadata), minus what it returned
 	Footprint    int64   `json:"footprint"`               // process memory as the OS charges it (macOS phys_footprint, Linux RssAnon+VmSwap, Windows private bytes); 0 where unknown
+	// Views counts live checkouts by use state (feature "ls.state").
+	Views *ViewStates `json:"views,omitempty"`
 	// Warnings name host settings that slow the mount down, each with its fix.
 	Warnings []string `json:"warnings,omitempty"`
 }
@@ -388,6 +428,43 @@ type RmArgs struct {
 	KeepCommits     bool       `json:"keep_commits,omitempty"`
 	IfID            CheckoutID `json:"if_id,omitempty"`
 	IfTouched       time.Time  `json:"if_touched,omitzero"`
+}
+
+// ReclaimArgs asks the daemon to remove rebuildable paths (such as
+// node_modules) from a checkout's upper, where its own writes live, to free
+// disk space. The daemon does it only under the checkout's exclusive lock, and
+// only while the checkout is quiescent and its generation is still
+// IfGeneration; otherwise it refuses and changes nothing. Each path must end
+// in a name on the daemon's reclaim list (the reclaim setting, node_modules by
+// default). The lower layers, shared caches and other checkouts are never
+// touched: where a lower layer holds the path, it shows through again.
+type ReclaimArgs struct {
+	Checkout     string   `json:"checkout"`
+	Paths        []string `json:"paths"`         // slash-separated, relative to the checkout root
+	IfGeneration uint64   `json:"if_generation"` // Use.Generation the caller read
+	DryRun       bool     `json:"dry_run,omitempty"`
+}
+
+// Reclaim results.
+const (
+	Reclaimed      = "reclaimed"
+	ReclaimRefused = "refused"
+	ReclaimDryRun  = "dry_run" // checks passed; nothing was changed
+)
+
+// ReclaimReply is what a reclaim did, or why it did nothing.
+type ReclaimReply struct {
+	Result string `json:"result"`
+	Reason string `json:"reason,omitempty"` // why it was refused
+	State  string `json:"state"`            // Use.State under the lock
+	// Generation is the checkout's generation after the call: raised by a
+	// reclaim, the current one when refused or dry.
+	Generation uint64 `json:"generation"`
+	// ReclaimedBytes is the disk space the removal freed (or would free): the
+	// allocated blocks of files none of whose names remain elsewhere.
+	ReclaimedBytes uint64   `json:"reclaimed_bytes"`
+	Removed        []string `json:"removed"` // paths the upper held, removed (or to be removed)
+	Absent         []string `json:"absent"`  // paths the upper did not hold
 }
 
 // PruneArgs removes the checkouts Select picks and their unused snapshots unless

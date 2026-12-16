@@ -34,10 +34,11 @@ func URL() string {
 }
 
 // tagPattern matches a release tag, as opposed to a development build's
-// pseudo-version or "(devel)".
-var tagPattern = regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
+// pseudo-version or "(devel)". Releases are vX.Y.Z, or vX.Y.Z-automancer.N
+// for an Automancer build of an upstream release.
+var tagPattern = regexp.MustCompile(`^v\d+\.\d+\.\d+(-automancer\.\d+)?$`)
 
-// IsTag reports whether version names a release (vX.Y.Z).
+// IsTag reports whether version names a release (vX.Y.Z or vX.Y.Z-automancer.N).
 func IsTag(version string) bool { return tagPattern.MatchString(version) }
 
 // Platform is a GOOS/GOARCH pair.

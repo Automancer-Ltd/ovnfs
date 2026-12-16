@@ -125,6 +125,7 @@ type verbs struct {
 	Rm          rmCmd                     `cmd:"" group:"clean up" help:"remove a checkout and its unused snapshots, with whatever was not applied or landed"`
 	Prune       pruneCmd                  `cmd:"" group:"clean up" help:"remove matching checkouts and unused snapshots"`
 	Drop        dropCmd                   `cmd:"" group:"clean up" help:"release a snapshot"`
+	Reclaim     reclaimCmd                `cmd:"" group:"clean up" help:"free disk space: remove rebuildable trees (node_modules) from a checkout nothing uses, if its generation is still the one given"`
 	Attach      attachCmd                 `cmd:"" group:"other machines" help:"make a checkout appear on another machine over ssh; content moves on first read"`
 	Send        sendCmd                   `cmd:"" group:"other machines" help:"attach over ssh, first installing ovnfs there if missing; PATH there links to the checkout"`
 	Push        pushCmd                   `cmd:"" group:"other machines" help:"have attached machines fetch all content they still read from this one, so they work without it"`
