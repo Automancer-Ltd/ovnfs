@@ -49,6 +49,12 @@ func Listen(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Keep the path on Close: a recreated state directory can give the same
+	// socket path to a newer daemon, and this listener's close must not remove
+	// that socket. Listen above already replaces a demonstrably stale one.
+	if ul, ok := l.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	if err := restrict(path); err != nil {
 		l.Close()
 		return nil, err

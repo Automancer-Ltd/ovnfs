@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,13 +26,15 @@ type Server struct {
 	fs         *exportFS
 	since      time.Time // when the mount started serving
 	mountpoint string
+	mountID    string   // mountinfo's major:minor for this mount; empty when unknown
 	abort      *os.File // this connection's fusectl abort file; nil without fusectl
 }
 
 // Mount serves e at mountpoint until Unmount, creating the directory. A dead
 // mount left there by a server that was killed before it unmounted (kill -9,
 // the OOM killer) is detached first, since it fails both mkdir and a new
-// mount. It mounts through fusermount3 (or fusermount), so it needs no root
+// mount; a live ovnfs mount left by a daemon that lost its state is detached
+// too. It mounts through fusermount3 (or fusermount), so it needs no root
 // where the distribution allows unprivileged FUSE mounts.
 func Mount(e *export.Export, mountpoint string, opts Options) (*Server, error) {
 	if opts.AllowOther && os.Geteuid() != 0 {
@@ -39,6 +43,9 @@ func Mount(e *export.Export, mountpoint string, opts Options) (*Server, error) {
 		}
 	}
 	if err := detachDead(mountpoint); err != nil {
+		return nil, err
+	}
+	if err := detachLive(mountpoint); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(mountpoint, 0o755); err != nil {
@@ -82,10 +89,12 @@ func Mount(e *export.Export, mountpoint string, opts Options) (*Server, error) {
 	// forced Unmount can only unmount plainly.
 	var stx unix.Statx_t
 	var abort *os.File
+	var mountID string
 	if err := unix.Statx(unix.AT_FDCWD, mountpoint, unix.AT_STATX_DONT_SYNC, 0, &stx); err == nil {
+		mountID = fmt.Sprintf("%d:%d", stx.Dev_major, stx.Dev_minor)
 		abort, _ = os.OpenFile(fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", stx.Dev_major<<20|stx.Dev_minor), os.O_WRONLY, 0)
 	}
-	return &Server{srv: srv, fs: fs, since: since, mountpoint: mountpoint, abort: abort}, nil
+	return &Server{srv: srv, fs: fs, since: since, mountpoint: mountpoint, mountID: mountID, abort: abort}, nil
 }
 
 // detachDead lazily unmounts mountpoint when it is a FUSE mount whose server
@@ -99,16 +108,94 @@ func detachDead(mountpoint string) error {
 	if err := unix.Statx(unix.AT_FDCWD, mountpoint, unix.AT_STATX_FORCE_SYNC, unix.STATX_TYPE, &stx); !errors.Is(err, unix.ENOTCONN) {
 		return nil
 	}
-	bin, err := exec.LookPath("fusermount3")
+	bin, err := fusermount()
 	if err != nil {
-		if bin, err = exec.LookPath("fusermount"); err != nil {
-			return fmt.Errorf("fuse: detach dead mount %s: %w", mountpoint, err)
-		}
+		return fmt.Errorf("fuse: detach dead mount %s: %w", mountpoint, err)
 	}
 	if out, err := exec.Command(bin, "-u", "-z", mountpoint).CombinedOutput(); err != nil {
 		return fmt.Errorf("fuse: detach dead mount %s: %w: %s", mountpoint, err, bytes.TrimSpace(out))
 	}
 	return nil
+}
+
+// detachLive lazily unmounts mountpoint when it is a live ovnfs FUSE mount.
+// A daemon whose state directory was removed leaves exactly that: the mount
+// still answers, but no admin socket can stop it, and fusermount3 then fails
+// its writable-mountpoint check against the read-only export root. Lazily,
+// because processes may still hold the mount as their working directory.
+func detachLive(mountpoint string) error {
+	info, mounted, err := mountAt(mountpoint)
+	if err != nil {
+		return fmt.Errorf("fuse: inspect mount %s: %w", mountpoint, err)
+	}
+	if !mounted || info.fstype != "fuse.ovnfs" {
+		return nil
+	}
+	bin, err := fusermount()
+	if err != nil {
+		return fmt.Errorf("fuse: detach live mount %s: %w", mountpoint, err)
+	}
+	if out, err := exec.Command(bin, "-u", "-z", mountpoint).CombinedOutput(); err != nil {
+		return fmt.Errorf("fuse: detach live mount %s: %w: %s", mountpoint, err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// mountInfo is the mountinfo identity of one mount point.
+type mountInfo struct {
+	id     string // major:minor
+	fstype string
+}
+
+// mountAt returns the mount at dir, or false when dir is not a mount point.
+func mountAt(dir string) (mountInfo, bool, error) {
+	target := canonicalPath(dir)
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return mountInfo{}, false, err
+	}
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+	for line := range strings.Lines(string(data)) {
+		fields := strings.Fields(line)
+		if len(fields) < 7 {
+			continue
+		}
+		sep := slices.Index(fields[6:], "-")
+		if sep < 0 {
+			continue
+		}
+		sep += 6
+		if sep+1 >= len(fields) || unescape.Replace(fields[4]) != target {
+			continue
+		}
+		return mountInfo{id: fields[2], fstype: fields[sep+1]}, true, nil
+	}
+	return mountInfo{}, false, nil
+}
+
+// canonicalPath resolves aliases in dir's parent without entering a possibly
+// mounted directory.
+func canonicalPath(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	dir = filepath.Clean(dir)
+	parent, err := filepath.EvalSymlinks(filepath.Dir(dir))
+	if err != nil {
+		return dir
+	}
+	return filepath.Join(parent, filepath.Base(dir))
+}
+
+// fusermount finds the unprivileged FUSE mount helper.
+func fusermount() (string, error) {
+	if bin, err := exec.LookPath("fusermount3"); err == nil {
+		return bin, nil
+	}
+	if bin, err := exec.LookPath("fusermount"); err == nil {
+		return bin, nil
+	}
+	return "", errors.New("fusermount3/fusermount not found")
 }
 
 // Unmount ends the mount and returns once the server has stopped. It fails
@@ -118,7 +205,14 @@ func detachDead(mountpoint string) error {
 // detaches the dead mount. Without fusectl at mount time force cannot abort,
 // and a busy mount fails as without it.
 func (s *Server) Unmount(force bool) error {
-	if err := s.srv.Unmount(); err != nil {
+	if !s.mountIsOurs() {
+		// The mount was replaced or detached from outside: unmounting the path
+		// would end somebody else's mount. Abort this connection instead.
+		if s.abort != nil {
+			_, _ = s.abort.Write([]byte("1"))
+		}
+		s.srv.Wait()
+	} else if err := s.srv.Unmount(); err != nil {
 		err = fmt.Errorf("fuse: unmount %s: %w", s.mountpoint, err)
 		if !force {
 			return err
@@ -141,6 +235,21 @@ func (s *Server) Unmount(force bool) error {
 		s.abort = nil
 	}
 	return nil
+}
+
+// mountIsOurs reports whether mountpoint still carries this server's mount.
+// Mount may replace a live mount, after which the old server's Unmount must
+// not detach the new one. An unknown mount ID or an unreadable mount table
+// keeps the old behaviour of unmounting the path.
+func (s *Server) mountIsOurs() bool {
+	if s.mountID == "" {
+		return true
+	}
+	info, mounted, err := mountAt(s.mountpoint)
+	if err != nil {
+		return true
+	}
+	return mounted && info.fstype == "fuse.ovnfs" && info.id == s.mountID
 }
 
 // Invalidate drops the kernel's cached copies of checkout paths the daemon

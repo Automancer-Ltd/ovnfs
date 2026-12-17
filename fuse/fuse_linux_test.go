@@ -456,6 +456,28 @@ func TestMountReplacesDeadMount(t *testing.T) {
 	f.read(t, "alpha/file", "lower")
 }
 
+// TestMountReplacesLiveMount checks that a live ovnfs mount at the mountpoint
+// does not make the next Mount fail fusermount3's writable-mountpoint check:
+// the export root is 0555, so the check answers EACCES on it.
+func TestMountReplacesLiveMount(t *testing.T) {
+	f := newFixture(t, map[string]string{"file": "lower"})
+	f.read(t, "alpha/file", "lower")
+	first := f.srv
+	srv, err := Mount(f.export, f.mnt, Options{})
+	if err != nil {
+		t.Fatalf("Mount over a live mount: %v", err)
+	}
+	f.srv = srv
+	ended := make(chan struct{})
+	go func() { first.Wait(); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replaced mount's server did not end")
+	}
+	f.read(t, "alpha/file", "lower")
+}
+
 // TestForcedUnmountEndsBusyMount checks that a forced Unmount ends a mount the
 // plain one refuses while a file on it is open (the daemon's "stop again to
 // force"): the mountpoint is a plain directory again, and the holder's
