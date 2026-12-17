@@ -398,6 +398,42 @@ func TestListenStaleRace(t *testing.T) {
 	}
 }
 
+// TestListenKeepsSocketPathAcrossStateRecreate verifies that closing a listener
+// whose state directory was deleted and recreated does not remove the socket a
+// newer listener made at the same path.
+func TestListenKeepsSocketPathAcrossStateRecreate(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovn-recreate-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "sock")
+	first, err := Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	second, err := Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("closing the first listener removed the second socket: %v", err)
+	}
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("second socket does not answer after the first closed: %v", err)
+	}
+	conn.Close()
+	second.Close()
+}
+
 // TestListenStaleAndRegular verifies stale cleanup never removes a regular file.
 func TestListenStaleAndRegular(t *testing.T) {
 	dir, err := os.MkdirTemp("", "ovn-stale-")
@@ -417,6 +453,11 @@ func TestListenStaleAndRegular(t *testing.T) {
 		t.Fatal(err)
 	}
 	fresh.Close()
+	// Listen keeps socket paths on Close so a recreated state directory cannot
+	// lose a newer daemon's socket; remove this one before making a regular file.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte("preserve"), 0600); err != nil {
 		t.Fatal(err)
 	}
