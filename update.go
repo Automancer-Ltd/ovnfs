@@ -31,7 +31,7 @@ func (cmd *updateCmd) Run(c *cli) error {
 	if err != nil {
 		return fmt.Errorf("finding this binary: %w", err)
 	}
-	updated, err := update(c.ctx, exe, bi)
+	updated, err := update(c.ctx, release.Stencil(), exe, bi)
 	if err != nil || !updated {
 		return err
 	}
@@ -45,10 +45,14 @@ func (cmd *updateCmd) Run(c *cli) error {
 // reports whether it changed anything. A binary go install built, which records
 // the module's checksum unlike a build in a clone, is rebuilt with go install
 // from the latest module version; a release binary is replaced by the latest
-// release's from the build service. A build in a clone is refused: pulling and
-// rebuilding there updates it.
-func update(ctx context.Context, exe string, bi *debug.BuildInfo) (bool, error) {
+// release's from rel, once it matches the size and SHA-256 of the release's
+// signed manifest. It never moves to an older release. A build in a clone is
+// refused: pulling and rebuilding there updates it.
+func update(ctx context.Context, rel release.Service, exe string, bi *debug.BuildInfo) (bool, error) {
 	current, viaGo := bi.Main.Version, bi.Main.Sum != ""
+	if release.IsFork(current) {
+		return false, fmt.Errorf("ovnfs %s is an Automancer build; the installer that pins it updates it, not Stencil's build service", current)
+	}
 	if !viaGo && !release.IsTag(current) {
 		return false, fmt.Errorf("ovnfs %s was built in a clone; pull and rebuild it there", current)
 	}
@@ -62,13 +66,19 @@ func update(ctx context.Context, exe string, bi *debug.BuildInfo) (bool, error) 
 		latest = strings.TrimSpace(string(out))
 	} else {
 		var err error
-		if bin, err = release.Find(ctx, "", runtime.GOOS, runtime.GOARCH); err != nil {
+		if bin, err = rel.Find(ctx, "", runtime.GOOS, runtime.GOARCH); err != nil {
 			return false, err
 		}
 		latest = bin.Tag
 	}
 	if latest == current {
 		fmt.Fprintf(stderr, "%s is the latest\n", paint(stderr, styleGreen, "ovnfs "+current))
+		return false, nil
+	}
+	// Never down: a build service replaying an older signed release must not
+	// roll this binary back, nor does a release withdrawn after it shipped.
+	if release.IsTag(current) && release.IsTag(latest) && release.Compare(latest, current) < 0 {
+		fmt.Fprintf(stderr, "%s is newer than the latest release, %s; keeping it\n", paint(stderr, styleGreen, "ovnfs "+current), latest)
 		return false, nil
 	}
 	fmt.Fprintf(stderr, "%s %s from ovnfs %s to %s\n", paint(stderr, styleYellow, "updating"), exe, current, paint(stderr, styleGreen, latest))
