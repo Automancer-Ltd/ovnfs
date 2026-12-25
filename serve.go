@@ -209,7 +209,9 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 		return err
 	}
 	settings.DropAppleDouble = !cmd.NFSXattrs
-	go releaseIdle()
+	idleCtx, cancelIdle := context.WithCancel(context.Background())
+	defer cancelIdle()
+	go releaseIdle(idleCtx)
 	var mem *overlay.Memory
 	if cmd.Memory > 0 {
 		limit := int64(cmd.Memory)

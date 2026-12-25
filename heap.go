@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"runtime/debug"
 	"runtime/metrics"
 	"time"
@@ -8,14 +9,13 @@ import (
 	"github.com/stencil-hq/ovnfs/api"
 )
 
-// An idle daemon returns its garbage and free heap to the OS: every
-// idleCheck, one that allocated less than idleAlloc since the previous check
-// and holds more than idleExcess of heap beyond its live heap collects and
-// releases it, so its footprint falls back to its live heap after a burst.
+// Only force a collection after a quiet interval with substantial excess.
 const (
-	idleCheck  = 10 * time.Second
-	idleAlloc  = 16 << 20
-	idleExcess = 16 << 20
+	idleCheck    = 10 * time.Second
+	idleAlloc    = 16 << 20
+	idleExcess   = 16 << 20
+	idleReclaim  = 8 << 20 // minimum return to keep collecting every check
+	idleMaxDelay = 5 * time.Minute
 )
 
 // heapMetrics are the runtime/metrics samples readHeap takes, in heapSample order.
@@ -57,19 +57,54 @@ func reportHeap(s *api.Status) {
 	s.Footprint = footprint()
 }
 
-// releaseIdle returns the heap beyond the live heap to the OS whenever the
-// daemon has gone quiet, so its footprint falls back to its live heap after a
-// burst instead of keeping GOGC's headroom; serve runs it for the life of the
-// process.
-func releaseIdle() {
-	last := readHeap().allocs
-	for range time.Tick(idleCheck) {
-		h := readHeap()
-		quiet := h.allocs-last < idleAlloc
-		last = h.allocs
-		if quiet && h.inUse+h.free > h.live+idleExcess {
-			debug.FreeOSMemory()
-			last = readHeap().allocs
+// backed is the heap still backed by the OS (HeapSys - HeapReleased).
+// Moving bytes from in-use spans to free pages alone saves no memory.
+func (h heapSample) backed() uint64 { return h.inUse + h.free }
+
+func releaseIdle(ctx context.Context) {
+	runIdleGC(ctx, readHeap, debug.FreeOSMemory)
+}
+
+// Keep sampling at idleCheck even while forced collections are backed off.
+// A busy interval resets the delay, leaving the first quiet check eligible.
+func runIdleGC(ctx context.Context, sample func() heapSample, release func()) {
+	ticker := time.NewTicker(idleCheck)
+	defer ticker.Stop()
+	last := sample()
+	floor := last.backed()
+	delay := idleCheck
+	var retry time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			h := sample()
+			busy := h.allocs-last.allocs >= idleAlloc
+			last = h
+
+			// Also catch growth spread over several quiet intervals.
+			floor = min(floor, h.backed())
+			if busy || h.backed() >= floor+idleAlloc {
+				delay = idleCheck
+				retry = time.Time{}
+			}
+			if busy || now.Before(retry) || h.backed() <= h.live+idleExcess {
+				continue
+			}
+
+			release()
+			after := sample()
+			last = after
+			floor = after.backed()
+			// Allocations during collection can mask a useful release.
+			if h.backed() >= after.backed()+idleReclaim || after.allocs-h.allocs >= idleAlloc {
+				delay = idleCheck
+				continue
+			}
+			// Fragmentation can keep the excess high indefinitely.
+			delay = min(2*delay, idleMaxDelay)
+			retry = now.Add(delay)
 		}
 	}
 }

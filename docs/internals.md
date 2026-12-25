@@ -780,9 +780,11 @@ becomes reclaimable without waiting for another checkout to fill the cache.
 
 The Go collector runs with its defaults (`GOGC=100`: the heap may grow to twice
 the live heap between collections; `GOGC` and `GOMEMLIMIT` apply as usual). A
-daemon that allocated less than 16 MiB in the last 10 s returns its garbage
-and free heap to the OS, so its footprint falls back to its live heap after a
-burst. `ovnfs status` shows the Go heap (live, in use, held from the OS) and the
+daemon that allocated less than 16 MiB in the last 10 s tries to return heap
+memory if it holds more than 16 MiB beyond its live heap. If it returns less
+than 8 MiB, it doubles the retry interval up to 5 minutes. It still checks
+every 10 s so a new allocation burst restores the normal pace.
+`ovnfs status` shows the Go heap (live, in use, held from the OS) and the
 process footprint the OS charges (`heap_live`, `heap_in_use`, `go_held`,
 `footprint` in JSON).
 
