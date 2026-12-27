@@ -260,6 +260,54 @@ func TestIDsSurviveRestart(t *testing.T) {
 	}
 }
 
+// TestRemovedCheckoutAnswersNoEnt answers calls on names and attributes below
+// a removed checkout NOENT, so an rm -rf running there ends quietly, and STALE
+// again once its name is taken, so clients drop what they cached of the old
+// one. File contents, and files removed from a live checkout, stay STALE.
+func TestRemovedCheckoutAnswersNoEnt(t *testing.T) {
+	s := newRestartable(t, map[string]string{"dir/file": "x", "gone": "x"})
+	s.create(t, "a")
+	s.create(t, "live")
+	c := nfstest.Start(t, s.export.NFS())
+	dir, file := lookup(t, c, "a/dir"), lookup(t, c, "a/dir/file")
+	live, gone := lookup(t, c, "live"), lookup(t, c, "live/gone")
+	st, err := c.Remove(live, "gone")
+	nfsStatus(t, st, nfstest.OK, err)
+	names := func(want uint32) {
+		t.Helper()
+		_, st, err := c.GetAttr(dir)
+		nfsStatus(t, st, want, err)
+		_, st, err = c.Access(dir, 1)
+		nfsStatus(t, st, want, err)
+		_, _, st, err = c.Lookup(dir, "file")
+		nfsStatus(t, st, want, err)
+		st, err = c.Remove(dir, "file")
+		nfsStatus(t, st, want, err)
+		st, err = c.Rmdir(dir, "file")
+		nfsStatus(t, st, want, err)
+	}
+	contents := func() {
+		t.Helper()
+		_, _, st, err := c.Read(file, 0, 1)
+		nfsStatus(t, st, nfstest.Stale, err)
+		_, _, st, err = c.Write(file, 0, []byte("y"), 0)
+		nfsStatus(t, st, nfstest.Stale, err)
+	}
+
+	if err := s.reg.Rm(context.Background(), api.RmArgs{Checkout: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	names(nfstest.NoEnt)
+	contents()
+	_, st, err = c.GetAttr(gone)
+	nfsStatus(t, st, nfstest.Stale, err)
+
+	s.create(t, "a")
+	names(nfstest.Stale)
+	contents()
+	nfsRead(t, c, lookup(t, c, "a/dir/file"), "x")
+}
+
 // TestRemovedCheckoutHandleStaysStale keeps a handle of a removed checkout
 // stale once a new checkout of the same folder takes the removed one's slot,
 // where the same file ids name the same base files.
@@ -477,12 +525,12 @@ func TestVanishedCacheHandleNFS(t *testing.T) {
 		t.Fatalf("host out modified: %q, %v", data, err)
 	}
 
-	// A retired or removed checkout's vanished handle must remain STALE.
+	// A removed checkout's vanished handle has no pre-fence attributes left.
 	if err := f.reg.Rm(context.Background(), api.RmArgs{Checkout: "app"}); err != nil {
 		t.Fatal(err)
 	}
 	_, st, err = c.GetAttr(rlibFH)
-	nfsStatus(t, st, nfstest.Stale, err)
+	nfsStatus(t, st, nfstest.NoEnt, err)
 }
 
 // TestCachedFencedReadDetectsHostChangeNFS verifies that a fenced cache-root

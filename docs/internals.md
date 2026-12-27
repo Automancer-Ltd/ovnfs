@@ -307,7 +307,10 @@ each frozen layer's map their entries' identities, the base resolves its
 capture nodes, and every hit is verified with a lookup. An id that names no
 visible entry is stale. A protocol handle that outlives its file, its
 checkout or a daemon restart is answered as stale, and clients recover by
-looking the name up again.
+looking the name up again. While a removed checkout's name is not taken
+again, NFSv3 calls on names and attributes get `NOENT` for its handles
+instead, so an `rm -rf` running in it ends quietly; `READ`, `WRITE` and
+`COMMIT` still get `STALE`.
 
 An NFS handle is 64 bytes: the file id, a generation — the checkout's life
 (a counter persisted with the slot, so a handle of a removed checkout never

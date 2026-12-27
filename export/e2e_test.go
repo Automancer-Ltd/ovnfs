@@ -189,7 +189,7 @@ func TestNFSCheckoutRouting(t *testing.T) {
 	nfsNames(t, c, c.Root, "beta")
 	for _, fh := range [][]byte{a, af} {
 		_, status, err := c.GetAttr(fh)
-		nfsStatus(t, status, nfstest.Stale, err)
+		nfsStatus(t, status, nfstest.NoEnt, err)
 	}
 	_, _, status, err = c.Read(af, 0, 10)
 	nfsStatus(t, status, nfstest.Stale, err)

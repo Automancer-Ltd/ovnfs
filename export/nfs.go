@@ -82,6 +82,14 @@ func (n *nfsFS) Relocate(id, gen uint64) (string, bool) {
 	return p, true
 }
 
+// Removed reports whether the checkout an NFS handle, file id id with
+// generation gen, names a file of was removed and its name is not taken again
+// (see [nfs.RemovedBackend]).
+func (n *nfsFS) Removed(id, gen uint64) bool {
+	slot, _ := splitFileID(id)
+	return slot != 0 && n.rt.reg.Removed(slot, uint32(gen>>32))
+}
+
 // VanishedInfo returns the pre-fence attributes of a cache-root file handle
 // whose host file changed or left after the checkout opened, when gen is still
 // id's current handle generation.
@@ -185,6 +193,7 @@ func (n *nfsFS) Rename(from, to string) error {
 
 // The adapter is a complete NFS backend that remembers its lookups.
 var (
-	_ nfs.Backend       = (*nfsFS)(nil)
-	_ nfs.LookupBackend = (*nfsFS)(nil)
+	_ nfs.Backend        = (*nfsFS)(nil)
+	_ nfs.LookupBackend  = (*nfsFS)(nil)
+	_ nfs.RemovedBackend = (*nfsFS)(nil)
 )
