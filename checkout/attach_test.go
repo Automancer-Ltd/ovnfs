@@ -438,10 +438,13 @@ func TestAttachFetchesLazily(t *testing.T) {
 	if got := dst.read(h.Name, "a/new.txt"); got != "written in the checkout" {
 		t.Fatalf("a/new.txt = %q", got)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for l.servedCount() != 3 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	// The siblings arrive behind the read. The source counts a blob as served
+	// when it opens it, before sending it, so wait for them to be stored: ending
+	// the link earlier loses them.
+	key := LinkKey(got.Node, got.Source)
+	eventually(t, "the siblings of a/new.txt were never stored", func() bool {
+		return !slices.ContainsFunc(reg.Missing(key), func(w base.Want) bool { return w.Path == "a/one.txt" || w.Path == "a/two.txt" })
+	})
 	if n := l.servedCount(); n != 3 {
 		t.Fatalf("first read served %d blobs, want a/new.txt plus its two siblings", n)
 	}
