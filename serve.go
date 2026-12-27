@@ -296,8 +296,8 @@ func (cmd *serveCmd) Run(c *cli) (err error) {
 					s.Retire(name)
 				}
 			}
-			if l := files.Load(); l != nil && proto == "nfs" {
-				l.serving(func() { refreshRoot(mount) })
+			if l, rt := files.Load(), router.Load(); l != nil && rt != nil && proto == "nfs" {
+				l.serving(func() { refreshRoot(mount, rt.Lstat) })
 			}
 		}})
 	if err != nil {

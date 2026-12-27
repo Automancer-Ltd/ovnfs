@@ -16,7 +16,7 @@ func serveNFS(net.Listener, *export.Export, *stats.Recorder, mountSettings) erro
 }
 
 // refreshRoot has no NFS client cache to refresh on Windows.
-func refreshRoot(string) {}
+func refreshRoot(string, func(string) (os.FileInfo, error)) {}
 
 // refreshPaths has no NFS client cache to refresh on Windows.
 func refreshPaths(string, string, []string, []string, func(string) (os.FileInfo, error)) {}
