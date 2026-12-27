@@ -427,6 +427,53 @@ func TestPathFollowsChanges(t *testing.T) {
 	}
 }
 
+// A concurrent host build can delete the whole output tree between Cargo's
+// stat and remove_dir_all. Its replacement must not enter the checkout.
+func TestEvictedCacheDirectoryNFS(t *testing.T) {
+	f := newStack(t, map[string]string{
+		"target/CACHEDIR.TAG":        "Signature: 8a477f597d28d172789f06886806bc55\n",
+		"target/build/pkg/out/old.o": "old",
+		"target/build/other":         "unrelated",
+	})
+	f.create(t, "app")
+	c := nfstest.Start(t, f.export.NFS())
+	build := lookup(t, c, "app/target/build")
+	pkg := lookup(t, c, "app/target/build/pkg")
+	out := lookup(t, c, "app/target/build/pkg/out")
+	host := filepath.Join(f.lower, "target", "build", "pkg")
+	if err := os.RemoveAll(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(host, "out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(host, "out", "new.o")
+	if err := os.WriteFile(file, []byte("host"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Any other removal invalidates the router's cached handle paths.
+	st, err := c.Remove(build, "other")
+	nfsStatus(t, st, nfstest.OK, err)
+	nfsNames(t, c, build, "pkg")
+	nfsNames(t, c, pkg, "out")
+	nfsNames(t, c, out)
+	_, _, st, err = c.Lookup(out, "new.o")
+	nfsStatus(t, st, nfstest.NoEnt, err)
+
+	st, err = c.Rmdir(pkg, "out")
+	nfsStatus(t, st, nfstest.OK, err)
+	_, st, err = c.GetAttr(out)
+	nfsStatus(t, st, nfstest.Stale, err)
+	fresh, st, err := c.Mkdir(pkg, "out", 0o755)
+	nfsStatus(t, st, nfstest.OK, err)
+	nfsCreate(t, c, fresh, "new.o", "checkout")
+	nfsRead(t, c, lookup(t, c, "app/target/build/pkg/out/new.o"), "checkout")
+	if data, err := os.ReadFile(file); err != nil || string(data) != "host" {
+		t.Fatalf("host output changed: %q, %v", data, err)
+	}
+}
+
 // TestVanishedCacheHandleNFS exercises a client holding NFSv3 handles of
 // fenced cache-root files (like cargo's target/) after the host rewrites or
 // removes them: GETATTR and ACCESS return the pre-fence metadata, SETATTR

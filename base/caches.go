@@ -84,7 +84,7 @@ type Caches struct {
 	proofsMu sync.Mutex
 	proofs   map[string]bool
 	locator  locator    // resolves State identities to view paths (platform)
-	seen     fencedMemo // pre-fence metadata of cache-root files handed out
+	seen     fencedMemo // pre-fence metadata of cache-root entries handed out
 	// names holds the view paths of the Named identities handed out (see
 	// [Caches.lookupInfo]).
 	namesMu sync.RWMutex

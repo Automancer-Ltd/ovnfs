@@ -396,7 +396,11 @@ lookup (`base/fence.go`):
 - a directory is shown unless it was made after the fence, where the
   filesystem records birth times (APFS, ext4, XFS, Btrfs, NTFS): entries
   coming and going move a directory's change time, which therefore says
-  nothing;
+  nothing. A directory whose identity the snapshot handed out stays as a
+  shell if the host removes or replaces it: a build can still enumerate,
+  remove and recreate it through an open handle. The snapshot keeps just
+  its name, identity and metadata in memory, not its contents. Files the
+  host removed are gone and its new files stay hidden;
 - an entry on another volume, such as a mount point below a root, is not
   shown;
 - every directory above an entry must be a real directory of the folder,

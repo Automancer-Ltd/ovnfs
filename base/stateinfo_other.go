@@ -23,7 +23,7 @@ func (l *locator) listedInfo(info os.FileInfo, _, dir string) os.FileInfo {
 	return info
 }
 
-// rememberFenced records a pre-fence cache-root file's metadata when its State
+// rememberFenced records a pre-fence cache-root entry's metadata when its State
 // identity is immediately available without an extra syscall.
 func (c *Caches) rememberFenced(p string, info os.FileInfo) os.FileInfo {
 	if id, ok := ident.Of(info); ok {
