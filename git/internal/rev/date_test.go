@@ -2,10 +2,13 @@ package rev
 
 import (
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stencil-hq/ovnfs/git/internal/gittest"
 )
 
 var dateInputs = []string{
@@ -25,7 +28,7 @@ var dateInputs = []string{
 	"2005-04-07 10:00 PM", "2005-04-07 10pm", "10:00pm", "3 days ago 10am", "10am 3 days ago",
 	"1.week.ago", "1 sec ago", "30 mins ago", "5 seconds", "Mon, 7 Apr 2005 22:13:13 -0000",
 	"7 Apr 2005", "Apr 2005", "2005", "1999", "1969", "100000000", "99999999", "@99999999",
-	"4294967296", "00:00", "23:59:59", "24:00", "today noon", "noon today", "5 min ago",
+	"00:00", "23:59:59", "24:00", "today noon", "noon today", "5 min ago",
 	"5 hour", "1 days", "2005-04-07 10:00", "10:00 2005-04-07", "yesterday 10:00 +0200",
 	"15", "0", "31", "32", "1970", "2099", "2100", "3 5", "Oct", "Dec", "Oct 2005", "5 Oct",
 	"last oct", "2 3 days ago", "1 day 1 day ago", "9:14:30", "9:14:30.5", "9 pm", "13pm",
@@ -45,12 +48,23 @@ var dateInputs = []string{
 	"1/1/38", "1/1/70", "1/1/00", "05",
 }
 
+// largeDateInputs probe the limits git checks since 2.98; earlier ones ignored
+// or wrapped such numbers.
+var largeDateInputs = []string{
+	"4102444799", "4102444800", "4294967296", "99999999999999999999999", "foo 4294967296",
+	"4294967296 days ago", "99999999999999999999999 days ago", "3 4294967296 days ago",
+	"12:00 4294967296", "4294967296:00", "0004294967296", "3550 fridays ago", "3551 fridays ago",
+	"3552 fridays ago", "3553 fridays ago", "3552 mondays ago", "2147483647 fridays ago",
+	"1700000000 days ago", "90000000 seconds ago", "30000000 minutes ago",
+}
+
 // TestParseDateSlashDateLastYear pins, whatever the calendar, git's reading of
 // a slash date that the ten-day rule lets past the month's end: "12/1" on 23
 // November is last December's first, at now's time of day.
 func TestParseDateSlashDateLastYear(t *testing.T) {
 	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
-	if got, want := ParseDate("12/1", now), time.Date(2025, 12, 1, 10, 0, 0, 0, time.UTC); !got.Equal(want) {
+	if got, _ := ParseDate("12/1", now); !got.Equal(time.Date(2025, 12, 1, 10, 0, 0, 0, time.UTC)) {
+		want := time.Date(2025, 12, 1, 10, 0, 0, 0, time.UTC)
 		t.Fatalf("ParseDate(%q) = %v, want %v", "12/1", got, want)
 	}
 }
@@ -63,6 +77,10 @@ func TestParseDateMatchesGit(t *testing.T) {
 	g := newGit(t)
 	dir := t.TempDir()
 	g.run(dir, "init", "-q")
+	inputs := dateInputs
+	if gittest.Since(t, 2, 98) {
+		inputs = slices.Concat(inputs, largeDateInputs)
+	}
 	// zones maps the TZ git gets to the equivalent location ParseDate gets.
 	zones := [][2]string{
 		{"America/New_York", "America/New_York"},
@@ -88,17 +106,17 @@ func TestParseDateMatchesGit(t *testing.T) {
 			continue
 		}
 		var args []string
-		for _, in := range dateInputs {
+		for _, in := range inputs {
 			args = append(args, "--since="+in)
 		}
 		before := time.Now().Truncate(time.Second)
 		out := g.runEnv(dir, []string{"TZ=" + zone}, append([]string{"rev-parse"}, args...)...)
 		after := time.Now()
 		lines := strings.Split(out, "\n")
-		if len(lines) != len(dateInputs) {
-			t.Fatalf("got %d lines for %d inputs", len(lines), len(dateInputs))
+		if len(lines) != len(inputs) {
+			t.Fatalf("got %d lines for %d inputs", len(lines), len(inputs))
 		}
-		for i, in := range dateInputs {
+		for i, in := range inputs {
 			// git prints a time before the epoch (1/1/70 east of UTC) as its
 			// unsigned 64-bit wraparound.
 			u, err := strconv.ParseUint(strings.TrimPrefix(lines[i], "--max-age="), 10, 64)
@@ -106,8 +124,9 @@ func TestParseDateMatchesGit(t *testing.T) {
 				t.Fatalf("%q: unexpected git output %q", in, lines[i])
 			}
 			want := int64(u)
-			lo := ParseDate(in, before.In(loc)).Unix()
-			hi := ParseDate(in, after.In(loc)).Unix()
+			first, _ := ParseDate(in, before.In(loc))
+			last, _ := ParseDate(in, after.In(loc))
+			lo, hi := first.Unix(), last.Unix()
 			// Windows' mktime fails (-1) before the epoch, so git cannot be
 			// the oracle there.
 			if runtime.GOOS == "windows" && want == -1 && max(lo, hi) < 0 {
@@ -118,4 +137,25 @@ func TestParseDateMatchesGit(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestReflogDatesMatchGit compares which dates name a reflog entry.
+func TestReflogDatesMatchGit(t *testing.T) {
+	g := newGit(t)
+	dir := t.TempDir()
+	g.run(dir, "init", "-q", "-b", "main")
+	g.run(dir, "commit", "-q", "--allow-empty", "-m", "c")
+	inputs := slices.Concat(dateInputs, []string{"foo bar", "day", "fridays", "ago", "now foo", "last", "foo 3"})
+	if gittest.Since(t, 2, 98) {
+		inputs = slices.Concat(inputs, largeDateInputs)
+	}
+	var specs []string
+	for _, in := range inputs {
+		// Digits alone overflow git's int past 2^31, to no defined result.
+		if strings.Trim(in, "0123456789") == "" && len(in) > 10 || in > "2147483647" && len(in) == 10 {
+			continue
+		}
+		specs = append(specs, "HEAD@{"+in+"}")
+	}
+	compareResolve(t, g, dir, openSource(t, g, dir), specs)
 }

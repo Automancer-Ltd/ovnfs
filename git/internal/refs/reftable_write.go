@@ -195,7 +195,7 @@ func (w tableWriter) writeLogBlock(out []byte, logs []logRecord) ([]byte, error)
 			value = append(value, e.Committer.Email...)
 			value = appendVarint(value, uint64(e.Committer.When.Unix()))
 			_, offset := e.Committer.When.Zone()
-			value = binary.BigEndian.AppendUint16(value, uint16(tzOffsetField(offset)))
+			value = binary.BigEndian.AppendUint16(value, uint16(int16(offset/60)))
 			// git stores messages newline-terminated.
 			value = appendVarint(value, uint64(len(e.Message)+1))
 			value = append(append(value, e.Message...), '\n')
