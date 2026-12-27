@@ -301,6 +301,10 @@ func ceilingFor(cwd string) string {
 		c := filepath.Clean(e)
 		if resolve {
 			c = physical(c)
+		} else if !strings.HasPrefix(filepath.ToSlash(cwd), strings.TrimSuffix(e, "/")+"/") {
+			// git compares an unresolved entry as spelled with a path of
+			// forward slashes, so one with backslashes never matches.
+			continue
 		}
 		if c != cwd && within(cwd, c) && len(c) > len(best) {
 			best = c

@@ -47,6 +47,9 @@ func ownedByCurrentUser(path string) (bool, error) {
 	return false, nil
 }
 
+// loginName returns the account's login name.
+func loginName(u *user.User) string { return u.Username }
+
 // gecos returns the account's GECOS field.
 func gecos(u *user.User) string { return u.Name }
 
