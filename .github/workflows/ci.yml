@@ -52,11 +52,17 @@ jobs:
           - os: ubuntu-latest
             namespace: namespace-profile-linux-large
             race: -race
+            jj: x86_64-unknown-linux-musl.tar.gz
+            jj-sha256: 8b9f6a597d9c06a6e12cc4462438ce0b19c8bf493344423f8d66a099601ffd2e
           - os: macos-latest
             namespace: namespace-profile-macos-large
             race: -race
+            jj: aarch64-apple-darwin.tar.gz
+            jj-sha256: b07c08bb399066b4997322f368a2b55c0cac904e20027a2cd8ba0dbbcca65ede
           - os: windows-latest
             namespace: namespace-profile-windows-large
+            jj: x86_64-pc-windows-msvc.zip
+            jj-sha256: aa752a2ec0f9c71495b7f8a2aaf26c0f5569597a2dcd42b9172089e2da4ca6c5
     runs-on: ${{ github.event.pull_request.head.repo.fork && matrix.os || matrix.namespace }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,8 +73,7 @@ jobs:
           go-version-file: go.mod
       # FUSE tests mount for real. Ubuntu's fusermount3 AppArmor profile only
       # lets mounts go under the user's home, so test temp dirs move there. They
-      # get a tmpfs: Namespace's root is an overlayfs, where a file's device
-      # differs from its directory's, so ovnfs takes it for another volume's.
+      # get a tmpfs, a plain filesystem on every runner.
       - name: Set up FUSE
         if: runner.os == 'Linux'
         run: |
@@ -112,9 +117,34 @@ jobs:
           echo "$SHA256 *$FILE" | sha256sum -c
           "./$FILE" -y -ogit
           cygpath -w "$PWD/git/cmd" >> "$GITHUB_PATH"
+      # Without jj its tests skip. Its defaults change between releases as git's
+      # do.
+      - name: Install jj
+        env:
+          FILE: jj-v0.48.0-${{ matrix.jj }}
+          SHA256: ${{ matrix.jj-sha256 }}
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 "https://github.com/jj-vcs/jj/releases/download/v0.48.0/$FILE"
+          sum=$(openssl dgst -sha256 -r "$FILE")
+          [ "${sum%% *}" = "$SHA256" ] || { echo "::error::$FILE has checksum $sum"; exit 1; }
+          mkdir jj
+          case "$FILE" in
+            *.zip) unzip -q "$FILE" -d jj ;;
+            *) tar xzf "$FILE" -C jj ;;
+          esac
+          echo "$RUNNER_TEMP/jj" >> "$GITHUB_PATH"
       # WinFsp tests mount real drives when WinFsp is installed, else skip.
       - name: Set up WinFsp
         if: runner.os == 'Windows'
         run: choco install winfsp -y --no-progress
       - name: go test
         run: go test ${{ matrix.race }} ./...
+      # Namespace's root is an overlayfs with its layers on several filesystems,
+      # whose files report other devices than their directories.
+      - name: go test on overlayfs
+        if: runner.os == 'Linux'
+        run: go test ./base ./checkout ./export ./fuse
+        env:
+          TMPDIR: ${{ runner.temp }}
