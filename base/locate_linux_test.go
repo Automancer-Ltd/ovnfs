@@ -30,7 +30,7 @@ func TestLocatesEveryLookedUpCacheFile(t *testing.T) {
 			t.Fatal(err)
 		}
 		var ok bool
-		if ids[i], ok = ident.Of(info); !ok || ids[i].Space() != ident.State {
+		if ids[i], ok = ident.Of(info); !ok || !c.byPath && ids[i].Space() != ident.State {
 			t.Fatalf("%s: identity %v, %v; want a State one", p, ids[i], ok)
 		}
 	}

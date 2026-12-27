@@ -432,7 +432,12 @@ directory, against 2.0 µs for the clone it replaced.
 A shown file is the folder's own inode, so that inode is its identity
 (`State`; the root itself keeps its capture node's). That space numbers the
 state volume's inodes, which is why the view needs the folder on that volume
-and cache roots are empty directories elsewhere. A reused inode number
+and cache roots are empty directories elsewhere. An overlayfs whose layers
+are on several filesystems, as in some containers, is one volume, though its
+files report their layers' devices; its inode numbers repeat between files
+and directories, so entries there are identified by their paths instead, as
+is any entry whose inode number does not fit in 39 bits (an overlayfs with
+`xino`, for lower layers). A reused inode number
 cannot name two entries: its new holder was made after the fence, which
 hides it (a directory, where the filesystem records birth times). `Locate`
 maps an identity back to its path with `fsgetpath(2)` on

@@ -797,6 +797,9 @@ func TestBaseIdentities(t *testing.T) {
 			ino = ident.NTFSRecord(ino)
 		}
 		want, fits := ident.New(ident.State, ino)
+		if c.goesByPath(host) {
+			want, fits = ident.Named(pathHash(p)), true
+		}
 		listed, ok := ident.Of(entries[at])
 		if ok != fits || listed != want {
 			t.Fatalf("listed %s has identity %v, %v; want %v, %v", p, listed, ok, want, fits)

@@ -346,8 +346,8 @@ func (c *Caches) walkDir(b *Base, p string, from *Caches) bool {
 		if c.stopping(b) {
 			return true
 		}
-		if c.fence.shows("", info) {
-			c.hold(p+"/"+info.Name(), b.lower(p)+"/"+info.Name(), info, from)
+		if host := b.lower(p) + "/" + info.Name(); c.fence.shows(host, info) {
+			c.hold(p+"/"+info.Name(), host, info, from)
 		}
 	}
 	return false

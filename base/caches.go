@@ -72,6 +72,9 @@ type Caches struct {
 	// fence is where the view of the cache roots ends, set before the
 	// snapshot is served.
 	fence fence
+	// byPath gives every entry below a root its path's Named identity, since
+	// the volume's inode numbers name none (see [volume.splitsInodes]).
+	byPath bool
 	// listed is closed once roots is set: every local root is known, and
 	// those that are no directory are already in tree.
 	listed chan struct{}
@@ -124,16 +127,18 @@ func (b *Base) newCaches(id string) *Caches {
 	if !c.virtual || len(b.gitRoots) != 0 {
 		c.files = newTree(t)
 	}
-	folder, errFolder := volumeID(b.meta.Dir)
-	if state, errState := volumeID(b.config.StateDir); errFolder == nil && errState == nil && folder == state {
+	folder, errFolder := volumeOf(b.meta.Dir)
+	state, errState := volumeOf(b.config.StateDir)
+	if errFolder == nil && errState == nil && folder.device == state.device {
 		c.fence.volume = folder
 	}
+	c.byPath = errState == nil && state.splitsInodes(b.config.StateDir)
 	return c
 }
 
 // shared reports whether the folder is on the state's volume, so that the
 // snapshot shows the folder's cache roots.
-func (c *Caches) shared() bool { return c.fence.volume != 0 }
+func (c *Caches) shared() bool { return c.fence.volume.device != 0 }
 
 // TakeCaches starts snapshot id of a local base. It sets the fence now and
 // starts any local-root copies in the background, replacing earlier content
@@ -536,7 +541,11 @@ func (c *Caches) lstat(p, root string, n uint32, listing bool) (os.FileInfo, err
 	if p != root && (!r.Mode.IsDir() || !c.dirsBelow(root, p)) {
 		return nil, absent(p)
 	}
-	return c.files.lstat(p, &c.locator)
+	info, err := c.files.lstat(p, &c.locator)
+	if err != nil || !c.byPath && inodeFits(info) {
+		return info, err
+	}
+	return c.lookupInfo(info, "", p), nil
 }
 
 // list returns the entries of snapshot directory p, once complete.
@@ -554,7 +563,11 @@ func (c *Caches) list(p string) ([]os.FileInfo, error) {
 			return nil, err
 		}
 		host := filepath.Join(dir, e.Name())
-		out = append(out, c.locator.listedInfo(hostfile.Linked(info, host), host, p))
+		if info = hostfile.Linked(info, host); c.byPath || !inodeFits(info) {
+			out = append(out, c.listedInfo(info, host, p))
+			continue
+		}
+		out = append(out, c.locator.listedInfo(info, host, p))
 	}
 	return out, nil
 }

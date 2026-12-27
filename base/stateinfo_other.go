@@ -23,6 +23,12 @@ func (l *locator) listedInfo(info os.FileInfo, _, dir string) os.FileInfo {
 	return info
 }
 
+// inodeFits reports whether info's inode number can be a State identity.
+func inodeFits(info os.FileInfo) bool {
+	_, ok := ident.Of(info)
+	return ok
+}
+
 // rememberFenced records a pre-fence cache-root entry's metadata when its State
 // identity is immediately available without an extra syscall.
 func (c *Caches) rememberFenced(p string, info os.FileInfo) os.FileInfo {
