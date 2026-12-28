@@ -127,7 +127,7 @@ jobs:
           [ "${sum%% *}" = "$SHA256" ] || { echo "::error::$FILE has checksum $sum"; exit 1; }
           mkdir jj
           case "$FILE" in
-            *.zip) unzip -q "$FILE" -d jj ;;
+            *.zip) 7z x -y -ojj "$FILE" > /dev/null ;; # GitHub's Windows runner has no unzip here
             *) tar xzf "$FILE" -C jj ;;
           esac
           echo "$RUNNER_TEMP/jj" >> "$GITHUB_PATH"
