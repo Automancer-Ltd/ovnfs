@@ -88,6 +88,9 @@ func (v bottom) Locate(id ident.ID) (string, bool) {
 		}
 	case id.Space() == ident.State:
 		if v.c != nil {
+			if p, ok := v.c.seen.dirs.locate(id); ok && shown(p) {
+				return p, true
+			}
 			return v.c.locate(v.b, id.Value(), shown)
 		}
 	}
@@ -144,7 +147,7 @@ func (v bottom) ReadDir(p string) ([]os.FileInfo, error) {
 		return v.c.list(p)
 	}
 	if e.fenced {
-		return v.fencedDir(p)
+		return v.fencedDir(p, e.host)
 	}
 	if e.live {
 		return v.liveDir(p)

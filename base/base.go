@@ -169,19 +169,19 @@ func Capture(ctx context.Context, c Config, o source.Options) (source.Result, []
 	if err := os.MkdirAll(c.StateDir, 0o700); err != nil {
 		return source.Result{}, nil, err
 	}
-	lowerDev, err := volumeID(o.Root)
+	lower, err := volumeOf(o.Root)
 	if err != nil {
 		return source.Result{}, nil, err
 	}
-	stateDev, err := volumeID(c.StateDir)
+	state, err := volumeOf(c.StateDir)
 	if err != nil {
 		return source.Result{}, nil, err
 	}
 	var warnings []string
-	if lowerDev != stateDev {
+	if lower.device != state.device {
 		// A btrfs subvolume has its own device but clones within its filesystem.
 		warning := "source is on another volume than the state; "
-		if !clonesInto(o.Root, lowerDev, c.StateDir) {
+		if !clonesInto(o.Root, lower, c.StateDir) {
 			warning += "stored blobs"
 			if c.FrozenLocal {
 				warning += " and local paths"
@@ -198,17 +198,17 @@ func Capture(ctx context.Context, c Config, o source.Options) (source.Result, []
 
 // clonesInto reports whether a clone from the folder at root into dir
 // succeeds, probing with the first readable non-empty regular file under root
-// on its volume (see volumeID): an empty file clones even where blocks cannot
-// be shared. It writes only the clone into dir, and removes it. False also
+// on its volume on: an empty file clones even where blocks cannot be shared.
+// It writes only the clone into dir, and removes it. False also
 // when root holds no such file.
-func clonesInto(root string, volume uint64, dir string) bool {
+func clonesInto(root string, on volume, dir string) bool {
 	cloned := false
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if info, err := d.Info(); err != nil || !onVolume(info, volume) {
+			if info, err := d.Info(); err != nil || !on.holds(p, info) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -221,7 +221,7 @@ func clonesInto(root string, volume uint64, dir string) bool {
 			return nil
 		}
 		defer in.Close()
-		if info, err := in.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() == 0 || !onVolume(info, volume) {
+		if info, err := in.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() == 0 || !on.holds(p, info) {
 			return nil
 		}
 		probe := filepath.Join(dir, ".clone-"+rand.Text())

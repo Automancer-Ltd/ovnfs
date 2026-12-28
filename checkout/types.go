@@ -191,6 +191,13 @@ type Config struct {
 	Reclaimable []string
 }
 
+// removedCheckout is what Removed remembers of a checkout: the name it had and
+// its checkoutMeta.Life.
+type removedCheckout struct {
+	name string
+	life uint32
+}
+
 // Registry owns the live checkout namespace and all retained snapshot objects.
 type Registry struct {
 	mu           sync.RWMutex
@@ -212,6 +219,7 @@ type Registry struct {
 	nextSlot     uint16                     // where the next slot search starts (see allocSlotLocked)
 	nextLife     uint32                     // the last Life assigned
 	bySlot       map[uint16]*checkoutRecord // registered checkouts by checkoutMeta.Slot
+	removed      map[uint16]removedCheckout // the last checkout removed from each slot since the registry opened (see Removed)
 	proto        string
 	port         int
 	rootTime     atomic.Int64 // unix nanoseconds of the export root's mtime (see RootTime); written under mu

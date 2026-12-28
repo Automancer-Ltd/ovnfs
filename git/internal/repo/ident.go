@@ -131,10 +131,8 @@ func fullName(u *user.User) string {
 
 // accountName returns the login name, without a Windows "DOMAIN\" prefix.
 func accountName(u *user.User) string {
-	if i := strings.LastIndexByte(u.Username, '\\'); i >= 0 {
-		return u.Username[i+1:]
-	}
-	return u.Username
+	name := loginName(u)
+	return name[strings.LastIndexByte(name, '\\')+1:]
 }
 
 // mailDomain returns the host part of a default email address.

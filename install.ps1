@@ -28,7 +28,7 @@ if ($PSVersionTable.PSVersion -lt [version]"5.1") {
 # older signed release cannot hand it out. Before each release is tagged,
 # `go run ./internal/release/floor <tag>` sets it to the newest release of an
 # earlier minor version.
-$MinVersion = "0.12.0"
+$MinVersion = "0.13.2"
 
 $InstallDir = if ($env:OVNFS_INSTALL_DIR) { $env:OVNFS_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\ovnfs" }
 $BuildUrl = if ($env:OVNFS_BUILD_URL) { $env:OVNFS_BUILD_URL.TrimEnd("/") } else { "https://build.stencil.so" }

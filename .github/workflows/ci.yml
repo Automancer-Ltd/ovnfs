@@ -9,6 +9,8 @@ on:
 permissions:
   contents: read
 
+# Automancer fork: upstream's trusted runs use Stencil's Namespace profiles,
+# which this repository does not have, so every job stays on GitHub's runners.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -41,15 +43,22 @@ jobs:
         run: go run github.com/goreleaser/goreleaser/v2@v2.20.0 release --snapshot --clean
 
   test:
+    name: test (${{ matrix.os }}${{ matrix.race && format(', {0}', matrix.race) }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             race: -race
+            jj: x86_64-unknown-linux-musl.tar.gz
+            jj-sha256: 8b9f6a597d9c06a6e12cc4462438ce0b19c8bf493344423f8d66a099601ffd2e
           - os: macos-latest
             race: -race
+            jj: aarch64-apple-darwin.tar.gz
+            jj-sha256: b07c08bb399066b4997322f368a2b55c0cac904e20027a2cd8ba0dbbcca65ede
           - os: windows-latest
+            jj: x86_64-pc-windows-msvc.zip
+            jj-sha256: aa752a2ec0f9c71495b7f8a2aaf26c0f5569597a2dcd42b9172089e2da4ca6c5
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,16 +68,79 @@ jobs:
         with:
           go-version-file: go.mod
       # FUSE tests mount for real. Ubuntu's fusermount3 AppArmor profile only
-      # lets mounts go under the user's home, so test temp dirs move there.
+      # lets mounts go under the user's home, so test temp dirs move there. They
+      # get a tmpfs, a plain filesystem on every runner.
       - name: Set up FUSE
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y fuse3
-          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/tests"
+          sudo mount -t tmpfs -o mode=1777 tmpfs "$RUNNER_TEMP/tests"
+          echo "TMPDIR=$RUNNER_TEMP/tests" >> "$GITHUB_ENV"
+          mountpoint -q /sys/fs/fuse/connections ||
+            sudo mount -t fusectl fusectl /sys/fs/fuse/connections
+      # Tests compare ovnfs with the installed git, whose behavior changes
+      # between releases, so its version is pinned. ovnfs follows the newest;
+      # raising the pin can need changes in it. Git for Windows has no 2.98 yet,
+      # and its older one keeps the tests' version checks (gittest.Since) honest.
+      - name: Install git
+        if: runner.os != 'Windows'
+        env:
+          VERSION: 2.98.0
+          SHA256: e47d8a27b093a7f1c3bb7dd0b11af9a9f187b14b62349033f45e7e3c7ad15725
+        working-directory: ${{ runner.temp }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y libcurl4-openssl-dev libexpat1-dev libssl-dev zlib1g-dev
+          fi
+          curl -fsSLO --retry 3 "https://mirrors.edge.kernel.org/pub/software/scm/git/git-$VERSION.tar.xz"
+          echo "$SHA256  git-$VERSION.tar.xz" | shasum -a 256 -c
+          tar xf "git-$VERSION.tar.xz"
+          make -C "git-$VERSION" -j"$(getconf _NPROCESSORS_ONLN)" prefix="$RUNNER_TEMP/git" \
+            NO_GETTEXT=1 NO_TCLTK=1 NO_RUST=1 install > /dev/null
+          echo "$RUNNER_TEMP/git/bin" >> "$GITHUB_PATH"
+      - name: Install git
+        if: runner.os == 'Windows'
+        env:
+          TAG: v2.56.1.windows.2
+          FILE: PortableGit-2.56.1.2-64-bit.7z.exe
+          SHA256: 61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 "https://github.com/git-for-windows/git/releases/download/$TAG/$FILE"
+          echo "$SHA256 *$FILE" | sha256sum -c
+          "./$FILE" -y -ogit
+          cygpath -w "$PWD/git/cmd" >> "$GITHUB_PATH"
+      # Without jj its tests skip. Its defaults change between releases as git's
+      # do.
+      - name: Install jj
+        env:
+          FILE: jj-v0.48.0-${{ matrix.jj }}
+          SHA256: ${{ matrix.jj-sha256 }}
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 "https://github.com/jj-vcs/jj/releases/download/v0.48.0/$FILE"
+          sum=$(openssl dgst -sha256 -r "$FILE")
+          [ "${sum%% *}" = "$SHA256" ] || { echo "::error::$FILE has checksum $sum"; exit 1; }
+          mkdir jj
+          case "$FILE" in
+            *.zip) unzip -q "$FILE" -d jj ;;
+            *) tar xzf "$FILE" -C jj ;;
+          esac
+          echo "$RUNNER_TEMP/jj" >> "$GITHUB_PATH"
       # WinFsp tests mount real drives when WinFsp is installed, else skip.
       - name: Set up WinFsp
         if: runner.os == 'Windows'
         run: choco install winfsp -y --no-progress
       - name: go test
         run: go test ${{ matrix.race }} ./...
+      # Namespace's root is an overlayfs with its layers on several filesystems,
+      # whose files report other devices than their directories.
+      - name: go test on overlayfs
+        if: runner.os == 'Linux'
+        run: go test ./base ./checkout ./export ./fuse
+        env:
+          TMPDIR: ${{ runner.temp }}

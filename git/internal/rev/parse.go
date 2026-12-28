@@ -449,7 +449,14 @@ func (r *resolver) atSuffix(name, inner string) (object.ID, error) {
 	if n, err := strconv.Atoi(inner); err == nil && n >= 0 && n < 100000000 && !strings.HasPrefix(inner, "+") {
 		return r.reflogNth(full, n)
 	}
-	return r.reflogAt(full, ParseDate(inner, time.Now()))
+	at, ok := ParseDate(inner, time.Now())
+	if !ok {
+		return object.ID{}, unknown("bad date in %q", name+"@{"+inner+"}")
+	}
+	if at.Unix() == 0 {
+		return object.ID{}, unknown("no reflog entry at the epoch, which %q names", name+"@{"+inner+"}")
+	}
+	return r.reflogAt(full, at)
 }
 
 type suffixKind uint8
@@ -463,7 +470,7 @@ func branchSuffix(inner string) suffixKind {
 	switch strings.ToLower(inner) {
 	case "u", "upstream":
 		return suffixUpstream
-	case "push":
+	case "p", "push":
 		return suffixPush
 	}
 	return 0

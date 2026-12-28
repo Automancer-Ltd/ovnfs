@@ -42,6 +42,10 @@ func (l *locator) lookupInfo(info os.FileInfo, host, p string) os.FileInfo {
 	return snapshotInfo{FileInfo: info, host: host, view: p, loc: l}
 }
 
+// inodeFits reports true: Windows file information carries no file number, and
+// [snapshotInfo] looks it up when a client asks.
+func inodeFits(os.FileInfo) bool { return true }
+
 func (l *locator) listedInfo(info os.FileInfo, host, dir string) os.FileInfo {
 	return snapshotInfo{FileInfo: info, host: host, view: dir, listed: true, loc: l}
 }

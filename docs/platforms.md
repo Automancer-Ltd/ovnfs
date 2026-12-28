@@ -34,7 +34,9 @@ an ACL check or authentication of the RPC caller. The backend enforces its
 own restrictions when the client performs an operation.
 After creating or removing a checkout the daemon `statfs`es its own mount,
 making the client revalidate the export root so new checkouts show up
-immediately. After changing a checkout's files itself (`pull`), it `chmod`s
+immediately. macOS answers a second `statfs` within a tenth of a second from
+memory, so the daemon repeats it until the mount shows the root's new mtime.
+After changing a checkout's files itself (`pull`), it `chmod`s
 each changed file, and every directory from the checkout's root down to it, to
 the mode it already has, through the mount: the SETATTR replies carry the
 current attributes, and a client that finds them changed drops the file's

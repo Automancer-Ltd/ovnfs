@@ -154,20 +154,31 @@ func (t *Tracking) Upstream(branch string) (string, error) {
 	return tracking, nil
 }
 
+// pullRemote returns the remote branch pulls from: branch.<branch>.remote,
+// else the only configured remote, else "origin".
+func (t *Tracking) pullRemote(branch string) string {
+	if remote := t.get("branch." + branch + ".remote"); remote != "" {
+		return remote
+	}
+	if t.Config != nil {
+		if all := t.Config.Subsections("remote"); len(all) == 1 {
+			return all[0]
+		}
+	}
+	return "origin"
+}
+
 // PushRemote returns the remote branch would push to:
-// branch.<branch>.pushRemote, else remote.pushDefault, else
-// branch.<branch>.remote, else "origin". A URL naming exactly one
-// configured remote's push URL is replaced by that remote.
+// branch.<branch>.pushRemote, else remote.pushDefault, else the one it pulls
+// from. A URL naming exactly one configured remote's push URL is replaced by
+// that remote.
 func (t *Tracking) PushRemote(branch string) string {
 	remote := t.get("branch." + branch + ".pushremote")
 	if remote == "" {
 		remote = t.get("remote.pushdefault")
 	}
 	if remote == "" {
-		remote = t.get("branch." + branch + ".remote")
-	}
-	if remote == "" {
-		remote = "origin"
+		remote = t.pullRemote(branch)
 	}
 	if remote != "." && !t.remoteExists(remote) && t.Config != nil {
 		var match []string
@@ -201,40 +212,33 @@ func (t *Tracking) Push(branch string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var dst string
+	dst := local
+	var up string // set when only a push to the upstream is allowed
 	if len(push) > 0 {
 		var ok bool
 		if dst, ok = MapRef(push, local); !ok {
 			return "", fmt.Errorf("%w: push refspecs for '%s' do not include '%s'", ErrNoUpstream, remote, local)
 		}
 	} else {
-		// Observed: for @{push}, "upstream" is simply @{upstream} and
-		// "simple" is @{upstream} provided it has the branch's own name,
-		// whatever remote pushes go to.
+		// Observed: for @{push}, "upstream" is simply @{upstream}, whatever
+		// remote pushes go to.
 		switch mode := strings.ToLower(t.get("push.default")); mode {
 		case "nothing":
 			return "", fmt.Errorf("%w: push.default is nothing", ErrNoUpstream)
 		case "matching", "current":
-			dst = local
 		case "upstream", "tracking":
 			return t.Upstream(branch)
 		case "simple", "":
-			up, err := t.Upstream(branch)
-			if err != nil {
-				return "", err
+			if remote == t.pullRemote(branch) {
+				if up, err = t.Upstream(branch); err != nil {
+					return "", err
+				}
 			}
-			if merge, _ := t.mergeRef(branch); merge != local {
-				return "", fmt.Errorf("%w: cannot resolve 'simple' push to a single destination", ErrNoUpstream)
-			}
-			return up, nil
 		default:
 			return "", fmt.Errorf("%w: unknown push.default %q", ErrNoUpstream, mode)
 		}
 	}
-	if remote == "." {
-		return dst, nil
-	}
-	fetch, err := t.refspecs(remote, "fetch")
+	fetch, err := t.refspecs(remote, "fetch") // none for ".", which tracks nothing
 	if err != nil {
 		return "", err
 	}
@@ -242,15 +246,8 @@ func (t *Tracking) Push(branch string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%w: push destination '%s' on remote '%s' has no local tracking branch", ErrNoUpstream, dst, remote)
 	}
-	return tracking, nil
-}
-
-// mergeRef returns the first branch.<branch>.merge value.
-func (t *Tracking) mergeRef(branch string) (string, error) {
-	if t.Config != nil {
-		if all := t.Config.GetAll("branch." + branch + ".merge"); len(all) > 0 && all[0] != "" {
-			return all[0], nil
-		}
+	if up != "" && tracking != up {
+		return "", fmt.Errorf("%w: cannot resolve 'simple' push to a single destination", ErrNoUpstream)
 	}
-	return "", fmt.Errorf("%w for branch '%s'", ErrNoUpstream, branch)
+	return tracking, nil
 }

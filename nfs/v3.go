@@ -121,6 +121,7 @@ func (s *Server) nfs3(c *call, res *encoder) acceptStat {
 	p := v3procs[c.proc]
 	at := res.len()
 	res.u32(uint32(stOK))
+	args := c.args // run consumes c.args
 	timer := s.timers.v3[c.proc]
 	began := timer.Start()
 	var st status
@@ -147,6 +148,9 @@ func (s *Server) nfs3(c *call, res *encoder) acceptStat {
 	if c.args.err != nil {
 		return rpcGarbageArgs
 	}
+	if st == stStale && s.removed3(c.proc, args) {
+		st = stNoEnt
+	}
 	if st != stOK {
 		res.sizeAccepted = false
 		res.truncate(at)
@@ -156,6 +160,28 @@ func (s *Server) nfs3(c *call, res *encoder) acceptStat {
 		}
 	}
 	return rpcSuccess
+}
+
+// removed3 reports whether a STALE reply to proc, called with args, should be
+// NOENT: the handle's tree was removed as a whole (RemovedBackend), as a local
+// file system answers in a removed directory. Tools walking the tree then take
+// its entries as deleted, where rm -rf prints an error for each STALE one.
+//
+// STALE stays once the tree's path is taken again, since it makes the macOS
+// client drop the names it cached in the removed tree, and always for calls on
+// file contents, whose loss must not pass for a missing file.
+func (s *Server) removed3(proc uint32, args decoder) bool {
+	switch proc {
+	case v3GetAttr, v3Lookup, v3Access, v3Remove, v3Rmdir, v3ReadDir, v3ReadDirPlus:
+	default:
+		return false
+	}
+	rb, ok := s.FS.(RemovedBackend)
+	if !ok {
+		return false
+	}
+	id, gen, ok := args.fh(maxFH3)
+	return ok && rb.Removed(id, gen)
 }
 
 // path3 resolves a decoded file handle: BADHANDLE for one no server can have

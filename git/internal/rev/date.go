@@ -1,6 +1,7 @@
 package rev
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -9,15 +10,17 @@ import (
 // ParseDate interprets s as git does for <rev>@{<date>}: first as an exact
 // date (ISO 8601, RFC 2822, "@<unix> <zone>", a raw timestamp), else as an
 // approximate one ("yesterday", "3 days ago", "last friday noon", "Apr 7"),
-// relative to now in now's location. Like git it never fails: words it does
-// not understand are ignored, so pure garbage yields now.
+// relative to now in now's location. Words it does not understand are ignored.
+//
+// ok is false where git refuses <rev>@{<date>}: for pure garbage, which yields
+// now, and for a number too large to count with, which yields the epoch.
 //
 // The quirks below were all established by comparing with
 // `git rev-parse --since=<date>`, which prints the parsed timestamp.
-func ParseDate(s string, now time.Time) time.Time {
+func ParseDate(s string, now time.Time) (t time.Time, ok bool) {
 	toks := tokenizeDate(s)
 	if t, ok := parseExactDate(toks, now); ok {
-		return t
+		return t, true
 	}
 	return parseApproxDate(toks, now)
 }
@@ -322,11 +325,15 @@ func (f *fields) setDate(t dateTok, now time.Time) bool {
 	return try(n[0], n[1]) || try(n[1], n[0])
 }
 
+// isTimestamp reports a number git reads as a raw timestamp: one of more than
+// eight digits, up to the end of 2099.
+func isTimestamp(n int) bool { return n >= 100000000 && n < 4102444800 }
+
 // number places a loose number: a raw timestamp, a four-digit year, else the
 // first free of day, month and two-digit year.
 func (f *fields) number(n, digits int, now time.Time) {
 	switch {
-	case n >= 100000000 && n < 1<<32:
+	case isTimestamp(n):
 		f.timestamp = int64(n)
 	case digits == 4:
 		if validYear4(n) && f.year < 0 {
@@ -426,15 +433,18 @@ type approx struct {
 	yesterday    bool
 	today        bool
 	backIfFuture bool // "noon"/"tea" without a day mean the last one passed
+	touched      bool // some of the input meant something
+	overflow     bool // a number was too large
 }
 
-func parseApproxDate(toks []dateTok, now time.Time) time.Time {
+// parseApproxDate reads toks as ParseDate does an approximate date.
+func parseApproxDate(toks []dateTok, now time.Time) (t time.Time, ok bool) {
 	a := approx{f: newFields(), now: now, pending: -1}
 	for _, t := range toks {
 		switch t.kind {
 		case tokWord:
 			if t.word == "never" {
-				return time.Unix(0, 0)
+				return time.Unix(0, 0), true
 			}
 			a.word(t.word)
 		case tokNumber:
@@ -443,15 +453,24 @@ func parseApproxDate(toks []dateTok, now time.Time) time.Time {
 		case tokAt, tokZone, tokComma:
 			// Approximate dates ignore zones; "@" alone is noise.
 		}
+		if a.overflow {
+			return time.Unix(0, 0), false
+		}
 		if a.f.timestamp >= 0 {
-			return time.Unix(a.f.timestamp, 0)
+			return time.Unix(a.f.timestamp, 0), true
 		}
 	}
 	a.flush()
 	if a.f.timestamp >= 0 {
-		return time.Unix(a.f.timestamp, 0)
+		return time.Unix(a.f.timestamp, 0), true
 	}
-	return a.result()
+	return a.result(), a.touched
+}
+
+// tooLarge reports a number, of the given digit count, that git cannot count
+// with. Git skips a zero-padded one without looking at its value.
+func tooLarge(n, digits int) bool {
+	return n < 0 || n > math.MaxInt32 && len(strconv.Itoa(n)) == digits
 }
 
 // flush places a number no unit claimed.
@@ -465,6 +484,17 @@ func (a *approx) flush() {
 }
 
 func (a *approx) numberTok(t dateTok) {
+	a.touched = true
+	if len(t.nums) == 1 && isTimestamp(t.nums[0]) {
+		a.f.timestamp = int64(t.nums[0]) // whatever unit follows
+		return
+	}
+	for i, n := range t.nums {
+		if tooLarge(n, t.lens[i]) {
+			a.overflow = true
+			return
+		}
+	}
 	switch {
 	case len(t.nums) == 1:
 		a.pending, a.pendingLen = t.nums[0], t.lens[0]
@@ -485,6 +515,7 @@ func (a *approx) numberTok(t dateTok) {
 
 func (a *approx) word(w string) {
 	if n, ok := numberWords[w]; ok {
+		a.touched = true
 		a.flush()
 		a.pending, a.pendingLen = n, len(strconv.Itoa(n))
 		return
@@ -493,6 +524,7 @@ func (a *approx) word(w string) {
 		if a.pending < 0 {
 			return
 		}
+		a.touched = true
 		n := a.pending
 		a.pending = -1
 		switch u {
@@ -515,11 +547,16 @@ func (a *approx) word(w string) {
 		if a.pending < 0 {
 			return // a bare weekday names nothing (git ignores it)
 		}
+		a.touched = true
 		n := a.pending
 		a.pending = -1
 		back := (int(a.now.Weekday()) - d + 7) % 7
 		if back == 0 {
 			back = 7
+		}
+		if back+7*(n-1) > math.MaxInt32/(24*60*60) {
+			a.overflow = true
+			return
 		}
 		a.days += back + 7*(n-1)
 		a.dateSet = true
@@ -528,10 +565,12 @@ func (a *approx) word(w string) {
 	switch w {
 	case "last":
 		if a.pending < 0 {
+			a.touched = true
 			a.pending, a.pendingLen = 1, 1
 		}
 		return
 	case "am", "pm":
+		a.touched = true
 		a.ampm(w == "pm")
 		return
 	case "ago":
@@ -539,8 +578,13 @@ func (a *approx) word(w string) {
 	}
 	a.flush()
 	if m := monthIndex(w); m > 0 {
+		a.touched = true
 		a.f.month = m
 		return
+	}
+	switch w {
+	case "now", "yesterday", "today", "midnight", "noon", "tea":
+		a.touched = true
 	}
 	switch w {
 	case "yesterday":
@@ -631,7 +675,7 @@ func (a *approx) result() time.Time {
 	// the one at the resulting date.
 	_, offset := now.Zone()
 	t := time.Date(year, month, day, hour, min, sec, 0, time.FixedZone("", offset))
-	t = t.Add(-time.Duration(a.seconds) * time.Second)
+	t = time.Unix(t.Unix()-a.seconds, 0).In(t.Location())
 	if a.backIfFuture && !a.dateSet && t.After(now) {
 		t = t.AddDate(0, 0, -1)
 	}

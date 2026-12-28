@@ -36,14 +36,17 @@ func (i hostInfo) Identity() ident.ID { return i.id }
 // [ident.Named] identity instead of its inode's. A client names a file by
 // identity alone (an NFS handle), and the first write through one name parts
 // it from the others (overlay.FS.inherit), so that write must reach the name
-// it came through. A snapshot remembers the names it handed out, until it is
-// released, for [bottom.Locate].
+// it came through. So does every entry where inode numbers name none
+// (Caches.byPath), and one whose number is too large for an identity, as an
+// overlayfs with xino gives its lower layers' files. A snapshot remembers the
+// names it handed out, until it is released, for [bottom.Locate].
 
 // lookupInfo describes the folder's entry at view path p below a cache or
-// local root, from its lstat data info: with p's Named identity when it is a
-// file of several names, else as the locator does (host: see there).
+// local root, from its lstat data info: with p's Named identity when its inode
+// does not tell it (see [Caches.goesByPath]), else as the locator does (host:
+// see there).
 func (c *Caches) lookupInfo(info os.FileInfo, host, p string) os.FileInfo {
-	if hardLinked(info) {
+	if c.goesByPath(info) {
 		if id, ok := c.name(p); ok {
 			return hostInfo{FileInfo: info, id: id}
 		}
@@ -54,12 +57,18 @@ func (c *Caches) lookupInfo(info os.FileInfo, host, p string) os.FileInfo {
 // listedInfo is [Caches.lookupInfo] for an entry of a listing of view
 // directory dir.
 func (c *Caches) listedInfo(info os.FileInfo, host, dir string) os.FileInfo {
-	if hardLinked(info) {
+	if c.goesByPath(info) {
 		if id, ok := c.name(dir + "/" + info.Name()); ok {
 			return hostInfo{FileInfo: info, id: id}
 		}
 	}
 	return c.locator.listedInfo(info, host, dir)
+}
+
+// goesByPath reports whether the entry info describes takes its path's Named
+// identity rather than its inode's.
+func (c *Caches) goesByPath(info os.FileInfo) bool {
+	return c.byPath || hardLinked(info) || !inodeFits(info)
 }
 
 // hardLinked reports whether info describes a file with several names.

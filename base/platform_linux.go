@@ -11,15 +11,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// volumeID distinguishes filesystems that cannot share reflink extents.
-func volumeID(p string) (uint64, error) {
-	info, err := os.Stat(p)
-	if err != nil {
-		return 0, err
-	}
-	return uint64(info.Sys().(*syscall.Stat_t).Dev), nil
-}
-
 // fileIdentity returns the device and inode that tell one file from a lookalike.
 func fileIdentity(info os.FileInfo, _, _ string) (uint64, uint64, error) {
 	s := info.Sys().(*syscall.Stat_t)
@@ -35,12 +26,6 @@ func birthTime(host string, _ os.FileInfo) (int64, bool) {
 		return 0, false
 	}
 	return stx.Btime.Sec*int64(time.Second) + int64(stx.Btime.Nsec), true
-}
-
-// onVolume reports whether info describes an entry of volume (see volumeID).
-func onVolume(info os.FileInfo, volume uint64) bool {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	return !ok || uint64(st.Dev) == volume
 }
 
 // setTimes preserves symlink timestamps rather than changing their targets.

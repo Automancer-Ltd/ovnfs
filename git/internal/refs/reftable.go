@@ -553,31 +553,10 @@ func (t *table) decodeLog(b *block, off int, prev []byte) (logRecord, []byte, in
 	if d.err != nil {
 		return logRecord{}, nil, 0, d.err
 	}
-	rec.entry.Committer.When = time.Unix(int64(seconds), 0).In(time.FixedZone("", tzOffsetSeconds(tz)))
+	// tz is in minutes. Gits before 2.98 wrote the ±hhmm digits instead, whose
+	// zones read wrong here as they do in later gits; only display uses them.
+	rec.entry.Committer.When = time.Unix(int64(seconds), 0).In(time.FixedZone("", int(tz)*60))
 	return rec, key, d.off, nil
-}
-
-// tzOffsetSeconds decodes a log record's tz_offset. The documentation calls
-// it minutes from GMT, but git stores the signature's ±hhmm digits as a
-// decimal number (+0130 as 130, -0845 as -845), and git is the format's
-// reader that matters.
-func tzOffsetSeconds(tz int16) int {
-	v := int(tz)
-	sign := 1
-	if v < 0 {
-		sign, v = -1, -v
-	}
-	return sign * (v/100*60 + v%100) * 60
-}
-
-// tzOffsetField encodes a UTC offset in seconds as git's tz_offset.
-func tzOffsetField(offset int) int16 {
-	sign := 1
-	if offset < 0 {
-		sign, offset = -1, -offset
-	}
-	minutes := offset / 60
-	return int16(sign * (minutes/60*100 + minutes%60))
 }
 
 // decoder reads a sequence of fields, remembering the first error.

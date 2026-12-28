@@ -6,11 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/stencil-hq/ovnfs/git/internal/gittest"
 	"github.com/stencil-hq/ovnfs/git/internal/object"
 )
 
@@ -27,13 +29,27 @@ func testSignature(seconds int64) object.Signature {
 func gitReflog(r *gitRepo, name string) []string {
 	r.t.Helper()
 	out := r.git("reflog", "show", "--date=raw", "--format=%H|%gn|%ge|%gd|%gs", name, "--")
+	// Before 2.98 git showed a reftable's minutes as if they were ±hhmm digits.
+	minutes := r.backend == BackendReftable && !gittest.Since(r.t, 2, 98)
 	var lines []string
 	for line := range strings.Lines(out) {
 		// %gd is "<name>@{<date>}"; keep the date only, since git spells the
 		// name as given.
 		line = strings.TrimSuffix(line, "\n")
 		if i, j := strings.Index(line, "@{"), strings.Index(line, "}|"); i >= 0 && j > i {
-			line = line[:strings.LastIndex(line[:i], "|")+1] + line[i+2:j] + line[j+1:]
+			date := line[i+2 : j]
+			if sec, zone, _ := strings.Cut(date, " "); minutes {
+				n, err := strconv.Atoi(zone)
+				if err != nil {
+					r.t.Fatalf("git reflog date %q: %v", date, err)
+				}
+				sign := '+'
+				if n < 0 {
+					sign, n = '-', -n
+				}
+				date = fmt.Sprintf("%s %c%02d%02d", sec, sign, n/60, n%60)
+			}
+			line = line[:strings.LastIndex(line[:i], "|")+1] + date + line[j+1:]
 		}
 		lines = append(lines, line)
 	}
