@@ -140,6 +140,51 @@ func TestCacheRootsAreFenced(t *testing.T) {
 	gone(t, old, "after a newer snapshot", "node_modules/pkg/index.js", "node_modules/added/x.js")
 }
 
+// A listing can hand out a directory ID without a lookup of that name.
+// Its shell survives a host clean, but neither old nor new files do.
+func TestFencedDirectoryFromListing(t *testing.T) {
+	repo, dir := repository(t)
+	root := filepath.Join(dir, "node_modules")
+	for _, name := range []string{"a", "m", "z"} {
+		writeTestFile(t, filepath.Join(root, name, "old"), "old")
+	}
+	b, _ := createTestBase(t, repo, nil)
+	view := b.Bottom(b.TakeCaches("c1"))
+	entries, err := view.ReadDir("node_modules")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id ident.ID
+	for _, info := range entries {
+		if info.Name() == "m" {
+			id, _ = ident.Of(info)
+		}
+	}
+	if id == 0 {
+		t.Fatal("listing did not identify m")
+	}
+	if err := os.RemoveAll(filepath.Join(root, "m")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(root, "m", "new"), "new")
+	if p, ok := view.Locate(id); !ok || p != "node_modules/m" {
+		t.Fatalf("evicted directory resolves to %q, %v", p, ok)
+	}
+	if got := names(t, view, "node_modules"); !slices.Equal(got, []string{"a", "m", "z"}) {
+		t.Fatalf("directory listing after eviction: %v", got)
+	}
+	if got := names(t, view, "node_modules/m"); len(got) != 0 {
+		t.Fatalf("evicted directory lists %v", got)
+	}
+	gone(t, view, "host rebuilt the directory", "node_modules/m/old", "node_modules/m/new")
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(t, view, "node_modules"); !slices.Contains(got, "m") {
+		t.Fatalf("root lost an observed subdirectory: %v", got)
+	}
+}
+
 // TestFencedFileNeverChangesUnderAReader fails the reads of an open cache
 // file after a same-size rewrite with a restored mtime. A replacement can
 // invalidate the old descriptor but can never feed it new bytes.
@@ -752,6 +797,9 @@ func TestBaseIdentities(t *testing.T) {
 			ino = ident.NTFSRecord(ino)
 		}
 		want, fits := ident.New(ident.State, ino)
+		if c.goesByPath(host) {
+			want, fits = ident.Named(pathHash(p)), true
+		}
 		listed, ok := ident.Of(entries[at])
 		if ok != fits || listed != want {
 			t.Fatalf("listed %s has identity %v, %v; want %v, %v", p, listed, ok, want, fits)

@@ -3,6 +3,8 @@ package rev
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/stencil-hq/ovnfs/git/internal/gittest"
 )
 
 func TestTrackingMatchesGit(t *testing.T) {
@@ -44,10 +46,23 @@ func TestTrackingMatchesGit(t *testing.T) {
 		{name: "no-merge", cfg: [][2]string{{"branch.other.remote", "origin"}}},
 		{name: "unknown-remote", cfg: [][2]string{{"branch.other.remote", "nowhere"}, {"branch.other.merge", "refs/heads/main"}}},
 		{name: "multi-merge", cfg: [][2]string{{"branch.topic.merge", "refs/heads/topic"}}},
+		{name: "dot-remote-same-name", cfg: [][2]string{{"branch.topic.remote", "."}, {"branch.topic.merge", "refs/heads/topic"}}},
+		{name: "dot-remote-current", cfg: [][2]string{{"branch.topic.remote", "."}, {"push.default", "current"}}},
+		{name: "pushdefault-dot", cfg: [][2]string{{"remote.pushDefault", "."}}},
+		{name: "simple-renamed-tracking", cfg: [][2]string{{"branch.topic.merge", "refs/heads/topic"}, {"remote.origin.fetch", "+refs/heads/topic:refs/remotes/second/trunk"}}},
+		{name: "pushdefault-origin", cfg: [][2]string{{"remote.pushDefault", "origin"}, {"branch.topic.remote", "fork"}}},
+		{name: "pushdefault-missing", cfg: [][2]string{{"remote.pushDefault", "nowhere"}}},
 	}
 	specs := []string{"topic@{upstream}", "topic@{push}", "other@{u}", "other@{push}", "@{u}", "@{push}", "main@{push}"}
+	since298 := gittest.Since(t, 2, 98)
+	if since298 {
+		specs = append(specs, "topic@{p}", "@{P}")
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if !since298 && triangular(tc.cfg) {
+				t.Skip("git resolves a simple push to another remote since 2.98")
+			}
 			dir := filepath.Join(t.TempDir(), "r")
 			g.run(t.TempDir(), "init", "-q", "-b", "topic", dir)
 			tree := g.run(dir, "mktree")
@@ -67,6 +82,38 @@ func TestTrackingMatchesGit(t *testing.T) {
 			src := openSource(t, g, dir)
 			compareNames(t, g, dir, src, specs)
 		})
+	}
+}
+
+// triangular reports whether cfg pushes with push.default=simple to a remote
+// it names apart from the one it pulls from.
+func triangular(cfg [][2]string) bool {
+	other := false
+	for _, kv := range cfg {
+		switch kv[0] {
+		case "push.default":
+			return false
+		case "remote.pushDefault", "branch.topic.pushRemote":
+			other = true
+		}
+	}
+	return other
+}
+
+// TestPushToOnlyRemote pushes a branch without a configured remote to the only
+// one there is, whatever its name.
+func TestPushToOnlyRemote(t *testing.T) {
+	g := newGit(t)
+	dir := t.TempDir()
+	g.run(dir, "init", "-q", "-b", "topic")
+	commit := g.runInput(dir, "c\n", "commit-tree", g.run(dir, "mktree"))
+	g.run(dir, "update-ref", "refs/heads/topic", commit)
+	g.run(dir, "update-ref", "refs/remotes/mine/topic", commit)
+	g.run(dir, "config", "remote.mine.url", "https://example.com/mine.git")
+	g.run(dir, "config", "remote.mine.fetch", "+refs/heads/*:refs/remotes/mine/*")
+	for _, mode := range []string{"current", "simple"} {
+		g.run(dir, "config", "push.default", mode)
+		compareNames(t, g, dir, openSource(t, g, dir), []string{"@{push}", "topic@{push}"})
 	}
 }
 

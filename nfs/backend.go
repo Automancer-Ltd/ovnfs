@@ -72,6 +72,15 @@ type LookupBackend interface {
 	Lookup(p string) (os.FileInfo, uint64, error)
 }
 
+// RemovedBackend is optionally implemented by a Backend that removes whole
+// trees at once while clients hold handles in them. Removed reports whether
+// the handle (id, gen) is stale because its tree was removed, with nothing at
+// the tree's path since: NFSv3 then answers calls on names and attributes
+// NOENT instead of STALE (see Server.removed3).
+type RemovedBackend interface {
+	Removed(id, gen uint64) bool
+}
+
 // VanishedBackend is optionally implemented by a Backend whose fenced cache
 // entries can leave the view when the host changes or removes them while
 // clients still hold their handles. VanishedInfo reports the pre-fence

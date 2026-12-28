@@ -93,6 +93,8 @@ func TestDiscoverMatchesGit(t *testing.T) {
 			filepath.Join(main, "a") + string(filepath.Separator),
 			filepath.Join(main, "a", "b", "c"),
 			string(filepath.ListSeparator) + filepath.Join(main, "a"),
+			string(filepath.ListSeparator) + filepath.ToSlash(filepath.Join(main, "a")),
+			string(filepath.ListSeparator) + filepath.ToSlash(main) + "//a",
 			"relative" + string(filepath.ListSeparator) + filepath.Join(main, "a"),
 			filepath.Join(link),
 			filepath.Join(base, "mai"),

@@ -307,7 +307,10 @@ each frozen layer's map their entries' identities, the base resolves its
 capture nodes, and every hit is verified with a lookup. An id that names no
 visible entry is stale. A protocol handle that outlives its file, its
 checkout or a daemon restart is answered as stale, and clients recover by
-looking the name up again.
+looking the name up again. While a removed checkout's name is not taken
+again, NFSv3 calls on names and attributes get `NOENT` for its handles
+instead, so an `rm -rf` running in it ends quietly; `READ`, `WRITE` and
+`COMMIT` still get `STALE`.
 
 An NFS handle is 64 bytes: the file id, a generation — the checkout's life
 (a counter persisted with the slot, so a handle of a removed checkout never
@@ -393,7 +396,11 @@ lookup (`base/fence.go`):
 - a directory is shown unless it was made after the fence, where the
   filesystem records birth times (APFS, ext4, XFS, Btrfs, NTFS): entries
   coming and going move a directory's change time, which therefore says
-  nothing;
+  nothing. A directory whose identity the snapshot handed out stays as a
+  shell if the host removes or replaces it: a build can still enumerate,
+  remove and recreate it through an open handle. The snapshot keeps just
+  its name, identity and metadata in memory, not its contents. Files the
+  host removed are gone and its new files stay hidden;
 - an entry on another volume, such as a mount point below a root, is not
   shown;
 - every directory above an entry must be a real directory of the folder,
@@ -425,7 +432,12 @@ directory, against 2.0 µs for the clone it replaced.
 A shown file is the folder's own inode, so that inode is its identity
 (`State`; the root itself keeps its capture node's). That space numbers the
 state volume's inodes, which is why the view needs the folder on that volume
-and cache roots are empty directories elsewhere. A reused inode number
+and cache roots are empty directories elsewhere. An overlayfs whose layers
+are on several filesystems, as in some containers, is one volume, though its
+files report their layers' devices; its inode numbers repeat between files
+and directories, so entries there are identified by their paths instead, as
+is any entry whose inode number does not fit in 39 bits (an overlayfs with
+`xino`, for lower layers). A reused inode number
 cannot name two entries: its new holder was made after the fence, which
 hides it (a directory, where the filesystem records birth times). `Locate`
 maps an identity back to its path with `fsgetpath(2)` on

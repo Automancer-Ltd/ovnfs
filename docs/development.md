@@ -122,6 +122,8 @@ The separator preserves the arguments of a command launched by `run`.
 requests: `gofmt`, `go mod tidy -diff`, `go vet` for Linux, macOS and Windows,
 a snapshot GoReleaser build, then `go test` on all three (race detector on
 Linux and macOS, real FUSE mounts on Linux, real WinFsp drives on Windows).
+In this fork every job runs on GitHub's own runners; upstream's run on Stencil's
+Namespace profiles.
 
 Pushing a `v*` tag runs the same checks, then
 [`release.yml`](../.github/workflows/release.yml) has GoReleaser

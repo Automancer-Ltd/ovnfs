@@ -8,8 +8,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/stencil-hq/ovnfs/export"
 	"github.com/stencil-hq/ovnfs/nfs"
@@ -38,12 +40,33 @@ func serveNFS(l net.Listener, e *export.Export, rec *stats.Recorder, settings mo
 // refreshRoot makes the local NFS client revalidate the export root now
 // rather than after its attribute timeout: the FSSTAT reply carries the
 // root's attributes, and its changed mtime purges the client's cached names,
-// including a negative entry for a checkout created a moment ago. The caller
-// must hold no registry lock, since the server answers the FSSTAT, and must run
-// it through fileListener.serving, since without a server it hangs.
-func refreshRoot(mount string) {
-	var st syscall.Statfs_t
-	_ = syscall.Statfs(mount, &st)
+// including a negative entry for a checkout created a moment ago.
+//
+// macOS sends at most one FSSTAT per tenth of a second (its
+// vfs.generic.nfs.client.statfs_rate_limit) and answers any other statfs from
+// memory, so there it repeats until the mount shows the mtime the root has in
+// lstat, the daemon's own view of an export path, or two tenths have passed.
+//
+// The caller must hold no registry lock, since the server answers the FSSTAT,
+// and must run it through fileListener.serving, since without a server it
+// hangs.
+func refreshRoot(mount string, lstat func(name string) (os.FileInfo, error)) {
+	root, err := lstat("")
+	if err != nil {
+		return
+	}
+	for range 20 {
+		var st syscall.Statfs_t
+		_ = syscall.Statfs(mount, &st)
+		if runtime.GOOS != "darwin" {
+			return
+		}
+		seen, err := os.Stat(mount)
+		if err != nil || !seen.ModTime().Before(root.ModTime()) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // refreshPaths makes the local NFS client take the attributes of the paths of

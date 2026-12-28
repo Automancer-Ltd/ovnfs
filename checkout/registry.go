@@ -116,7 +116,7 @@ func Open(c Config) (*Registry, error) {
 	if err != nil {
 		return nil, coded(err)
 	}
-	r := &Registry{config: c, store: st, checkouts: make(map[string]*checkoutRecord), snapshots: make(map[string]*snapRecord), lineage: make(map[string]*snapRecord), bases: make(map[string]*baseRecord), layers: make(map[string]*layerRecord), intents: make(map[string]diskIntent), reserved: make(map[string]bool), watched: make(map[string]bool), folders: make(map[string]*reuseFolder), roots: make(map[string]string), nextSnapshot: d.NextSnapshot, nextSlot: d.NextSlot, nextLife: d.NextLife, bySlot: make(map[uint16]*checkoutRecord), proto: d.Proto, port: d.Port, gcWake: make(chan struct{}, 1), noticeWake: make(chan struct{}, 1), trashWake: make(chan chan struct{}, 1), stop: make(chan struct{})}
+	r := &Registry{config: c, store: st, checkouts: make(map[string]*checkoutRecord), snapshots: make(map[string]*snapRecord), lineage: make(map[string]*snapRecord), bases: make(map[string]*baseRecord), layers: make(map[string]*layerRecord), intents: make(map[string]diskIntent), reserved: make(map[string]bool), watched: make(map[string]bool), folders: make(map[string]*reuseFolder), roots: make(map[string]string), nextSnapshot: d.NextSnapshot, nextSlot: d.NextSlot, nextLife: d.NextLife, bySlot: make(map[uint16]*checkoutRecord), removed: make(map[uint16]removedCheckout), proto: d.Proto, port: d.Port, gcWake: make(chan struct{}, 1), noticeWake: make(chan struct{}, 1), trashWake: make(chan chan struct{}, 1), stop: make(chan struct{})}
 	r.rootTime.Store(time.Now().UnixNano())
 	r.commits.cond.L = &r.commits.mu
 	r.prepares = make(chan struct{}, prepareSlots)
@@ -453,6 +453,17 @@ func (r *Registry) SlotOwner(slot uint16) (name string, life uint32, ok bool) {
 		return "", 0, false
 	}
 	return h.meta.Name, h.meta.Life, true
+}
+
+// Removed reports whether the checkout that held slot with life was removed
+// and no checkout has its name now, so that every path a client knew in it
+// is gone. It forgets removals when the registry closes, and an earlier one
+// once another checkout is removed from the slot.
+func (r *Registry) Removed(slot uint16, life uint32) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	gone, ok := r.removed[slot]
+	return ok && gone.life == life && r.checkouts[gone.name] == nil
 }
 
 // EnterSlot is [Registry.Enter] for the checkout holding export slot, which

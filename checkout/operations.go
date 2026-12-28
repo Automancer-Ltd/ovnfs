@@ -1647,6 +1647,7 @@ func (r *Registry) remove(ctx context.Context, args api.RmArgs, picked time.Time
 	h.fs.CloseFiles()
 	r.dropCheckoutLocked(name, h)
 	delete(r.bySlot, h.meta.Slot)
+	r.removed[h.meta.Slot] = removedCheckout{name: name, life: h.meta.Life}
 	r.reserved[name] = true
 	r.dropCaches(h)
 	r.releaseLocked(h.base, h.stack)

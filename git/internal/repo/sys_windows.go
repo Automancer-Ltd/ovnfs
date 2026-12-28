@@ -4,9 +4,12 @@ package repo
 
 import (
 	"os/user"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+var procGetUserName = windows.NewLazySystemDLL("advapi32.dll").NewProc("GetUserNameW")
 
 // device is not available on Windows, so discovery does not stop at
 // filesystem boundaries there.
@@ -43,6 +46,18 @@ func ownedByCurrentUser(path string) (bool, error) {
 	}
 	// A zero token checks the calling thread's (or process's) own token.
 	return windows.Token(0).IsMember(admins)
+}
+
+// loginName returns what Git for Windows' getpwuid reports as the login name.
+// It differs from u's for the LocalSystem account, SYSTEM, which u names after
+// the computer.
+func loginName(u *user.User) string {
+	var buf [257]uint16 // UNLEN+1
+	n := uint32(len(buf))
+	if ok, _, _ := procGetUserName.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n))); ok == 0 {
+		return u.Username
+	}
+	return windows.UTF16ToString(buf[:])
 }
 
 // gecos returns what Git for Windows' getpwuid reports as the GECOS field:

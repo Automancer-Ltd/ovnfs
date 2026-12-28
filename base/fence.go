@@ -28,8 +28,9 @@ import (
 //     sets back, is before the fence;
 //   - a directory is there unless the folder made it since, where the
 //     filesystem records when: entries coming and going change a directory,
-//     so its change time says nothing;
-//   - an entry the folder rewrites, replaces or removes afterwards leaves
+//     so its change time says nothing. Once observed, its identity stays
+//     even if the host removes it (see [fencedDirs]);
+//   - a file the folder rewrites, replaces or removes afterwards leaves
 //     the checkout, as an evicted cache entry would. It never changes there,
 //     and nothing the folder makes later appears. Another name linked to a
 //     file, or unlinked from it, changes no byte of it: the snapshot's record
@@ -58,13 +59,13 @@ type fence struct {
 	at int64
 	// volume is the folder's volume, which is the state's: an entry on
 	// another, such as a mount point below a cache root, is not shown.
-	volume uint64
+	volume volume
 }
 
 // shows reports whether the view shows the folder's entry at host, which
 // info, its lstat data, describes.
 func (f fence) shows(host string, info os.FileInfo) bool {
-	if !onVolume(info, f.volume) {
+	if !f.volume.holds(host, info) {
 		return false
 	}
 	if info.IsDir() {
@@ -133,30 +134,45 @@ func (b *Base) lowerAncestorsAreDirs(p string) bool {
 // there, empty.
 func (v bottom) fenced(p, root string, n uint32) (entry, error) {
 	b, f := v.b, v.c.fence
-	if f.at == 0 && p != root || !b.lowerAncestorsAreDirs(p) {
+	if f.at == 0 && p != root {
 		return entry{}, absent(p)
+	}
+	if !b.lowerAncestorsAreDirs(p) {
+		return v.evicted(p)
 	}
 	host := b.lower(p)
 	info, err := hostfile.Lstat(host)
 	if err != nil {
-		if os.IsNotExist(err) && f.at != 0 {
-			v.c.forget(p)
+		if os.IsNotExist(err) || isNotDir(err) {
+			if f.at != 0 {
+				v.c.forget(p)
+			}
+			return v.evicted(p)
 		}
 		return entry{}, inView("lstat", p, err)
 	}
 	if f.at == 0 && !info.IsDir() || f.at != 0 && !v.shows(p, host, info) {
-		return entry{}, absent(p)
+		return v.evicted(p)
 	}
 	e := entry{host: host, folder: info, n: n, fenced: true}
 	if p == root {
 		e.info = hostInfo{FileInfo: info, id: captureID(n)}
-	} else {
-		e.info = v.c.lookupInfo(info, host, p)
-		if !info.IsDir() {
-			e.info = v.c.rememberFenced(p, e.info)
+		if info.IsDir() {
+			v.c.seen.dirs.put(captureID(n), p, info)
 		}
+	} else {
+		e.info = v.c.rememberFenced(p, v.c.lookupInfo(info, host, p))
 	}
 	return e, nil
+}
+
+// evicted leaves a previously observed directory usable without ever
+// listing its replacement. Files still leave the view when evicted.
+func (v bottom) evicted(p string) (entry, error) {
+	if info := v.c.seen.dirs.lookup(p); info != nil {
+		return entry{info: info, fenced: true}, nil
+	}
+	return entry{}, absent(p)
 }
 
 // shows reports whether the view shows the folder's entry that info, its lstat
@@ -169,16 +185,22 @@ func (v bottom) shows(p, host string, info os.FileInfo) bool {
 
 // fencedDir lists directory p, at or below a cache root: the folder's
 // entries the view's fence shows, sorted by name.
-func (v bottom) fencedDir(p string) ([]os.FileInfo, error) {
+func (v bottom) fencedDir(p, dir string) ([]os.FileInfo, error) {
 	f := v.c.fence
 	if f.at == 0 {
 		return []os.FileInfo{}, nil
 	}
-	dir := v.b.lower(p)
+	if dir == "" {
+		return v.c.seen.dirs.merge(p, nil, 0), nil
+	}
 	entries, err := fsys.ReadDir(dir)
 	if err != nil {
+		if os.IsNotExist(err) || isNotDir(err) {
+			return v.c.seen.dirs.merge(p, nil, 0), nil
+		}
 		return nil, inView("readdir", p, err)
 	}
+	liveDirs := 0
 	out := make([]os.FileInfo, 0, len(entries))
 	for _, e := range entries {
 		info, err := e.Info()
@@ -189,18 +211,20 @@ func (v bottom) fencedDir(p string) ([]os.FileInfo, error) {
 			return nil, inView("readdir", p, err)
 		}
 		// Darwin's stat carries everything the fence and State identity
-		// need. Linux needs a path only for a directory's statx birth time;
-		// Windows needs it for junctions and deferred file identities.
+		// need. Linux needs a path only for a directory's statx birth time
+		// and a file's overlayfs layer; Windows needs it for junctions and
+		// deferred file identities.
 		var host string
-		if runtime.GOOS == "windows" || runtime.GOOS == "linux" && info.IsDir() {
+		if runtime.GOOS == "windows" || runtime.GOOS == "linux" && info.IsDir() || f.volume.layers != nil {
 			host = filepath.Join(dir, e.Name())
 		}
 		if info = hostfile.Linked(info, host); f.shows(host, info) {
-			li := v.c.listedInfo(info, host, p)
-			if !info.IsDir() {
-				li = v.c.rememberFenced(p+"/"+info.Name(), li)
+			// Windows records only the identities a client asks for, after
+			// this listing, so the count cannot prove every name is present.
+			if runtime.GOOS != "windows" && info.IsDir() {
+				liveDirs++
 			}
-			out = append(out, li)
+			out = append(out, v.c.rememberFenced(p+"/"+info.Name(), v.c.listedInfo(info, host, p)))
 			continue
 		}
 		if info.IsDir() {
@@ -211,7 +235,7 @@ func (v bottom) fencedDir(p string) ([]os.FileInfo, error) {
 			out = append(out, v.c.rememberFenced(child, v.c.listedInfo(info, host, p)))
 		}
 	}
-	return out, nil
+	return v.c.seen.dirs.merge(p, out, liveDirs), nil
 }
 
 // live serves p, at or below virtual local root root (index node n), straight
@@ -220,7 +244,7 @@ func (v bottom) fencedDir(p string) ([]os.FileInfo, error) {
 // show only where the folder is on the state's volume.
 func (v bottom) live(p, root string, n uint32) (entry, error) {
 	b, vol := v.b, v.c.fence.volume
-	if p != root && vol == 0 || !b.lowerAncestorsAreDirs(p) {
+	if p != root && vol.device == 0 || !b.lowerAncestorsAreDirs(p) {
 		return entry{}, absent(p)
 	}
 	host := b.lower(p)
@@ -228,7 +252,7 @@ func (v bottom) live(p, root string, n uint32) (entry, error) {
 	if err != nil {
 		return entry{}, inView("lstat", p, err)
 	}
-	if p != root && !onVolume(info, vol) {
+	if p != root && !vol.holds(host, info) {
 		return entry{}, absent(p)
 	}
 	e := entry{host: host, n: n, live: true}
@@ -244,7 +268,7 @@ func (v bottom) live(p, root string, n uint32) (entry, error) {
 // the folder without fencing, skipping entries on other volumes.
 func (v bottom) liveDir(p string) ([]os.FileInfo, error) {
 	vol := v.c.fence.volume
-	if vol == 0 {
+	if vol.device == 0 {
 		return []os.FileInfo{}, nil
 	}
 	dir := v.b.lower(p)
@@ -262,10 +286,10 @@ func (v bottom) liveDir(p string) ([]os.FileInfo, error) {
 			return nil, inView("readdir", p, err)
 		}
 		var host string
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS == "windows" || vol.layers != nil {
 			host = filepath.Join(dir, e.Name())
 		}
-		if info = hostfile.Linked(info, host); onVolume(info, vol) {
+		if info = hostfile.Linked(info, host); vol.holds(host, info) {
 			out = append(out, v.c.listedInfo(info, host, p))
 		}
 	}
