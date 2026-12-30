@@ -89,19 +89,9 @@ func TestLookedUpIDsResolveWithoutLocating(t *testing.T) {
 		}
 		return id
 	}
-	// AllocsPerRun counts every malloc in the process, so a GC emptying a
-	// sync.Pool or another goroutine's burst can land in either measurement.
-	// Noise only adds: the fewest of a few rounds is the call's own cost.
-	fewest := func(f func()) float64 {
-		least := testing.AllocsPerRun(50, f)
-		for range 4 {
-			least = min(least, testing.AllocsPerRun(50, f))
-		}
-		return least
-	}
 	gen := n.Generation(lookup())
-	alone := fewest(func() { lookup() })
-	resolved := fewest(func() {
+	alone := fewestAllocs(50, func() { lookup() })
+	resolved := fewestAllocs(50, func() {
 		if p, ok := n.Path(lookup(), gen); !ok || p != "co/source" {
 			t.Fatalf("looked-up id resolves to %q (%v)", p, ok)
 		}
@@ -109,6 +99,20 @@ func TestLookedUpIDsResolveWithoutLocating(t *testing.T) {
 	if resolved != alone {
 		t.Fatalf("resolving a looked-up id allocates %v times: it was resolved afresh", resolved-alone)
 	}
+}
+
+// fewestAllocs returns the lowest allocation count of five AllocsPerRun rounds.
+// AllocsPerRun counts every malloc in the process, so a GC emptying a sync.Pool
+// or another goroutine's burst can land in a round; noise only adds.
+func fewestAllocs(runs int, f func()) float64 {
+	least := testing.AllocsPerRun(runs, f)
+	for range 4 {
+		if least == 0 {
+			break
+		}
+		least = min(least, testing.AllocsPerRun(runs, f))
+	}
+	return least
 }
 
 // slotOf returns checkout name's export slot.
@@ -137,7 +141,7 @@ func TestRequestIDsDoNotAllocate(t *testing.T) {
 		"ChildID": func() { nodes.ChildID("co", info) },
 		"Path":    func() { nodes.Path(id) },
 	} {
-		if n := testing.AllocsPerRun(100, fn); n != 0 {
+		if n := fewestAllocs(100, fn); n != 0 {
 			t.Errorf("%s allocates %v times", name, n)
 		}
 	}
