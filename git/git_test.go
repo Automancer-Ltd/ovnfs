@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stencil-hq/ovnfs/git/internal/gittest"
 )
 
 // testGit runs the real CLI so expectations do not duplicate the implementation.
@@ -191,6 +193,56 @@ func TestGitdir(t *testing.T) {
 	}
 	if commit != agent || testGit(t, r.Top, "rev-parse", "HEAD") != userHead {
 		t.Fatalf("FetchBranch = %s, want %s without moving HEAD", commit, agent)
+	}
+}
+
+// TestGitdirReftable gives checkouts of a reftable repository and of its linked
+// work tree the same HEAD and refs, in the files format, and keeps their commits
+// and branches out of the repository.
+func TestGitdirReftable(t *testing.T) {
+	testRepo(t) // skips without git and isolates its configuration
+	if !gittest.Since(t, 2, 45) {
+		t.Skip("git has no reftable support")
+	}
+	top := filepath.Join(t.TempDir(), "app")
+	testGit(t, filepath.Dir(top), "init", "-q", "-b", "main", "--ref-format=reftable", top)
+	testGit(t, top, "config", "user.name", "t")
+	testGit(t, top, "config", "user.email", "t@t")
+	testWrite(t, filepath.Join(top, "tracked"), "one\n")
+	testGit(t, top, "add", "tracked")
+	testGit(t, top, "commit", "-q", "-m", "one")
+	testGit(t, top, "tag", "-a", "v1", "-m", "v1")
+	testGit(t, top, "tag", "light")
+	testGit(t, top, "commit", "-q", "--allow-empty", "-m", "two")
+	testGit(t, top, "branch", "topic/nested", "HEAD~")
+	testGit(t, top, "update-ref", "refs/remotes/origin/main", "HEAD")
+	testGit(t, top, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+	linked := filepath.Join(filepath.Dir(top), "linked")
+	testGit(t, top, "worktree", "add", "-q", "--detach", linked, "HEAD~")
+	for _, dir := range []string{top, linked} {
+		r, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list := []string{"for-each-ref", "--format=%(refname) %(objectname) %(*objectname) %(symref)"}
+		before := testGit(t, dir, list...)
+		_, work := branchCheckout(t, r)
+		if got := testGit(t, work, "rev-parse", "--show-ref-format"); got != "files" {
+			t.Errorf("ref format = %s, want files", got)
+		}
+		if got := testGit(t, work, list...); got != before {
+			t.Errorf("refs:\n got %s\nwant %s", got, before)
+		}
+		for _, args := range [][]string{{"rev-parse", "HEAD"}, {"rev-parse", "--abbrev-ref", "HEAD"}} {
+			if got, want := testGit(t, work, args...), testGit(t, dir, args...); got != want {
+				t.Errorf("git %v = %s, want %s", args, got, want)
+			}
+		}
+		testGit(t, work, "switch", "-q", "-c", "agent")
+		testGit(t, work, "commit", "-q", "--allow-empty", "-m", "agent")
+		if got := testGit(t, dir, list...); got != before {
+			t.Errorf("checkout changed the repository's refs:\n got %s\nwant %s", got, before)
+		}
 	}
 }
 
