@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/stencil-hq/ovnfs/git/internal/refs"
 	"github.com/stencil-hq/ovnfs/internal/clone"
 	"github.com/stencil-hq/ovnfs/internal/hostfile"
 )
@@ -62,7 +63,8 @@ func realPath(p string) string {
 // HEAD, refs and config, the captured index, and a link to the shared objects. It
 // runs no git process: the config is edited as it is copied. The repository's
 // files are copied, not cloned ([clone.CopyTree]): the folder watcher would count
-// a clone of one as a change of the repository's git state.
+// a clone of one as a change of the repository's git state. The directory always
+// keeps its refs as files, whatever the repository's ref storage format.
 func (r *Repo) MakeGitdir(gitdir, objects, index string) error {
 	if err := os.Mkdir(gitdir, 0o755); err != nil {
 		return err
@@ -80,18 +82,19 @@ func (r *Repo) MakeGitdir(gitdir, objects, index string) error {
 		{"untrackedCache", "false"},
 		{"fsmonitor", "false"},
 	}, "worktree")
+	edited = editConfig(edited, "extensions", nil, "refStorage")
 	if err := os.WriteFile(filepath.Join(gitdir, "config"), []byte(edited), 0o644); err != nil {
+		return err
+	}
+	if err := r.copyRefs(gitdir); err != nil {
 		return err
 	}
 	copies := []struct {
 		src, dst string
-		required bool
 	}{
-		{filepath.Join(r.GitDir, "HEAD"), "HEAD", true},
-		{filepath.Join(r.GitDir, "config.worktree"), "config.worktree", false},
-		{filepath.Join(r.CommonDir, "packed-refs"), "packed-refs", false},
-		{filepath.Join(r.CommonDir, "shallow"), "shallow", false},
-		{filepath.Join(r.CommonDir, "info", "exclude"), filepath.Join("info", "exclude"), false},
+		{filepath.Join(r.GitDir, "config.worktree"), "config.worktree"},
+		{filepath.Join(r.CommonDir, "shallow"), "shallow"},
+		{filepath.Join(r.CommonDir, "info", "exclude"), filepath.Join("info", "exclude")},
 	}
 	for _, c := range copies {
 		dst := filepath.Join(gitdir, c.dst)
@@ -99,7 +102,7 @@ func (r *Repo) MakeGitdir(gitdir, objects, index string) error {
 			return err
 		}
 		err := clone.CopyTree(c.src, dst)
-		if err != nil && (c.required || !errors.Is(err, os.ErrNotExist)) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -113,10 +116,6 @@ func (r *Repo) MakeGitdir(gitdir, objects, index string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	// Empty directories hold no refs, and ref deletions leave many behind.
-	if err := copyFiles(filepath.Join(r.CommonDir, "refs"), filepath.Join(gitdir, "refs")); err != nil {
-		return err
-	}
 	if err := clone.File(index, filepath.Join(gitdir, "index")); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -126,6 +125,63 @@ func (r *Repo) MakeGitdir(gitdir, objects, index string) error {
 		}
 	}
 	return hostfile.Symlink(objects, filepath.Join(gitdir, "objects"))
+}
+
+// copyRefs writes the repository's HEAD and refs into gitdir in the files format.
+// A files repository's are copied as they are. A reftable repository's HEAD and
+// refs/heads are placeholders, so its refs are read from the tables instead.
+func (r *Repo) copyRefs(gitdir string) error {
+	if r.repo.RefBackend != refs.BackendReftable {
+		if err := clone.CopyTree(filepath.Join(r.GitDir, "HEAD"), filepath.Join(gitdir, "HEAD")); err != nil {
+			return err
+		}
+		err := clone.CopyTree(filepath.Join(r.CommonDir, "packed-refs"), filepath.Join(gitdir, "packed-refs"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		// Empty directories hold no refs, and ref deletions leave many behind.
+		return copyFiles(filepath.Join(r.CommonDir, "refs"), filepath.Join(gitdir, "refs"))
+	}
+	store := r.repo.Refs()
+	head, err := store.Read("HEAD")
+	if err != nil {
+		return err
+	}
+	list, err := store.List("refs/")
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(filepath.Join(gitdir, "refs"), 0o755); err != nil {
+		return err
+	}
+	// Without the "peeled" traits git peels a tag that has no ^ line itself.
+	var packed strings.Builder
+	packed.WriteString("# pack-refs with: sorted \n")
+	loose := []refs.Ref{head}
+	for _, ref := range list {
+		if ref.Symbolic() { // packed-refs cannot hold these
+			loose = append(loose, ref)
+			continue
+		}
+		packed.WriteString(ref.ID.String() + " " + ref.Name + "\n")
+		if !ref.Peeled.IsZero() {
+			packed.WriteString("^" + ref.Peeled.String() + "\n")
+		}
+	}
+	for _, ref := range loose {
+		value := ref.ID.String()
+		if ref.Symbolic() {
+			value = "ref: " + ref.Target
+		}
+		name := filepath.Join(gitdir, filepath.FromSlash(ref.Name))
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(name, []byte(value+"\n"), 0o644); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(gitdir, "packed-refs"), []byte(packed.String()), 0o644)
 }
 
 // LinkHooks links gitdir's hooks to the repository's, so git finds the hooks a

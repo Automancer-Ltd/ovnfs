@@ -112,7 +112,7 @@ func (r Result) ReuseKey() string {
 		e.string(index)
 		// Match everything MakeGitdir copies from the live repository.
 		meta := map[string]string{"gitdir": repo.GitDir, "commondir": repo.CommonDir}
-		for _, p := range []string{"HEAD", "config", "config.worktree", "packed-refs", "shallow", "info/exclude", "refs"} {
+		for _, p := range []string{"HEAD", "config", "config.worktree", "packed-refs", "shallow", "info/exclude", "refs", "reftable"} {
 			root := repo.CommonDir
 			if p == "HEAD" || p == "config.worktree" {
 				root = repo.GitDir
