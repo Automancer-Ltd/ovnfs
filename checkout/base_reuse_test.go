@@ -215,6 +215,46 @@ func TestBaseReuseGitPreservesIndependentState(t *testing.T) {
 	}
 }
 
+// TestCheckoutReftable opens checkouts of a reftable repository: git works in
+// them, a branch made since the last capture shows in the next, and a checkout of
+// a branch is on that branch.
+func TestCheckoutReftable(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	isolateGit(t)
+	dir := folder(t, map[string]string{"file": "tracked\n"})
+	if out, err := exec.Command("git", "-C", dir, "init", "-q", "-b", "main", "--ref-format=reftable").CombinedOutput(); err != nil {
+		t.Skipf("git has no reftable support: %s", out)
+	}
+	f := newFixture(t)
+	gitRun(t, dir, "add", ".")
+	gitRun(t, dir, "commit", "-qm", "initial")
+	head := gitRun(t, dir, "rev-parse", "HEAD")
+	f.newCheckout(dir, "first")
+	if got := gitRun(t, dir, "--git-dir="+f.gitdir("first"), "rev-parse", "HEAD"); got != head {
+		t.Fatalf("checkout HEAD = %s, want %s", got, head)
+	}
+	gitRun(t, dir, "branch", "topic")
+	f.newCheckout(dir, "second")
+	if got := gitRun(t, dir, "--git-dir="+f.gitdir("second"), "rev-parse", "topic"); got != head {
+		t.Fatalf("new branch = %s, want %s", got, head)
+	}
+	for rev, want := range map[string]string{"topic": "topic", "HEAD~0": "HEAD"} {
+		reply, err := f.reg.New(context.Background(), api.NewArgs{Dir: dir, Rev: rev})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gitdir := "--git-dir=" + f.gitdir(reply.Checkout.Name)
+		if got := gitRun(t, dir, gitdir, "rev-parse", "--abbrev-ref", "HEAD"); got != want {
+			t.Errorf("checkout of %s is on %s, want %s", rev, got, want)
+		}
+		if got := gitRun(t, dir, gitdir, "rev-parse", "HEAD"); got != head {
+			t.Errorf("checkout of %s: HEAD = %s, want %s", rev, got, head)
+		}
+	}
+}
+
 func TestBaseReuseBypassesRevisionAndTake(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
