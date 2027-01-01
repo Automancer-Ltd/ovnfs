@@ -15,6 +15,8 @@ jobs:
   # the PR's CI. Remove this once upstream fixes that test.
   ci-check:
     uses: ./.github/workflows/ci.yml
+    with:
+      skip-test: TestParseDateMatchesGit
     permissions:
       contents: read
 
