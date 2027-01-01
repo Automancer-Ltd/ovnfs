@@ -142,6 +142,7 @@ jobs:
         if: runner.os == 'Windows'
         run: choco install winfsp -y --no-progress
       - name: go test
+        shell: bash
         # skip-test names one date-dependent test red in upstream and this fork
         # at the year boundary (t47463); the release gate passes it, PR CI does not.
         run: |
